@@ -36,7 +36,12 @@ class RateLimitPaymentRequiredMiddleware:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or not is_proxy_path(get_route_path(scope)):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = get_route_path(scope)
+        # Search clients use the standard 429 / Retry-After contract.
+        if not is_proxy_path(path) or path == "/v1/search":
             await self.app(scope, receive, send)
             return
 
@@ -47,7 +52,7 @@ class RateLimitPaymentRequiredMiddleware:
                     logger.info(
                         "api_key_rate_limit_as_payment_required api_key_id=%s path=%s status=%s->%s",
                         api_key.id,
-                        get_route_path(scope),
+                        path,
                         RATE_LIMITED_STATUS,
                         PAYMENT_REQUIRED_STATUS,
                     )

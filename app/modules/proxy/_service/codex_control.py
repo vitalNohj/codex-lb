@@ -18,6 +18,8 @@ from app.core.balancer import (
     TrafficClass,
 )
 from app.core.clients.proxy import (
+    CODEX_ALPHA_SEARCH_PATH,
+    CODEX_ALPHA_SEARCH_REQUEST_KIND,
     CodexControlRequestPrivacyPolicy,
     CodexControlResponse,
     ProxyResponseError,
@@ -41,6 +43,7 @@ from app.modules.proxy.load_balancer import (
     effective_account_concurrency_caps,
     effective_routing_tunables,
 )
+from app.modules.proxy.search import is_search_upstream_timeout
 from app.modules.proxy.selection_errors import selection_failure_response
 
 logger = logging.getLogger("app.modules.proxy.service")
@@ -266,10 +269,12 @@ class _CodexControlMixin:
         api_key: ApiKeyData | None = None,
         success_gate: Callable[[str, CodexControlResponse], Awaitable[bool]] | None = None,
         privacy_policy: CodexControlRequestPrivacyPolicy = CodexControlRequestPrivacyPolicy.STANDARD,
+        request_budget_seconds: float | None = None,
     ) -> CodexControlResponse:
         proxy = cast(_CodexControlServiceProtocol, self)
         filtered = filter_inbound_headers(headers)
         normalized_path = path.strip("/")
+        is_search = normalized_path == CODEX_ALPHA_SEARCH_PATH
         effective_privacy_policy = (
             CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME if normalized_path == "realtime/calls" else privacy_policy
         )
@@ -278,15 +283,15 @@ class _CodexControlMixin:
         request_id = get_request_id() or ensure_request_id(None)
         start = _service_time().monotonic()
         base_settings = _service_get_settings()
-        deadline = start + base_settings.proxy_request_budget_seconds
-        settings = await _service_get_settings_cache().get()
-        bind_resilience_toggles(settings, startup_settings=base_settings)  # C2-3 resilience toggles
+        budget = base_settings.proxy_request_budget_seconds
+        if request_budget_seconds is not None:
+            budget = min(budget, request_budget_seconds)
+        deadline = start + budget
         affinity = _sticky_key_for_codex_control_request(
             headers,
             codex_session_affinity=codex_session_affinity,
         )
         selection_model = api_key.enforced_model if api_key is not None else None
-        routing_strategy = _routing_strategy(settings)
         account_id_value: str | None = None
         log_status = "error"
         log_error_code: str | None = None
@@ -297,7 +302,9 @@ class _CodexControlMixin:
         route_endpoint_id: str | None = None
         route_fallback_used: bool | None = None
         route_fail_closed_reason: str | None = None
-        request_kind = f"codex_control_{normalized_path.replace('/', '_')}"
+        request_kind = (
+            CODEX_ALPHA_SEARCH_REQUEST_KIND if is_search else f"codex_control_{normalized_path.replace('/', '_')}"
+        )
 
         def _account_id_for_log(account_id: str) -> str:
             if not sensitive_realtime_request:
@@ -325,6 +332,9 @@ class _CodexControlMixin:
             return response
 
         try:
+            settings = await _service_get_settings_cache().get()
+            bind_resilience_toggles(settings, startup_settings=base_settings)  # C2-3 resilience toggles
+            routing_strategy = _routing_strategy(settings)
             selection = await proxy._select_account_with_budget_compatible(
                 deadline,
                 request_id=request_id,
@@ -570,6 +580,13 @@ class _CodexControlMixin:
                 error.type if error else None,
             )
             log_error_message = log_error_message or (error.message if error else None)
+            if is_search:
+                if is_search_upstream_timeout(exc):
+                    log_error_code = "upstream_request_timeout"
+                elif exc.status_code == 429:
+                    log_error_code = "rate_limit_exceeded"
+                else:
+                    log_error_code = "upstream_unavailable"
             raise
         except UpstreamProxyRouteError as exc:
             route_fail_closed_reason = exc.reason
@@ -588,15 +605,18 @@ class _CodexControlMixin:
                 latency_ms=int((_service_time().monotonic() - start) * 1000),
                 status=log_status,
                 error_code=None if sensitive_realtime_request else log_error_code,
-                error_message=None if sensitive_realtime_request else log_error_message,
+                error_message=None if sensitive_realtime_request or is_search else log_error_message,
                 transport=_REQUEST_TRANSPORT_HTTP,
+                request_kind=request_kind if is_search else "normal",
                 failure_phase=None if sensitive_realtime_request else failure_metadata.failure_phase,
-                failure_detail=None if sensitive_realtime_request else failure_metadata.failure_detail,
+                failure_detail=None if sensitive_realtime_request or is_search else failure_metadata.failure_detail,
                 failure_exception_type=(
                     None if sensitive_realtime_request else failure_metadata.failure_exception_type
                 ),
                 upstream_status_code=None if sensitive_realtime_request else failure_metadata.upstream_status_code,
-                upstream_error_code=None if sensitive_realtime_request else failure_metadata.upstream_error_code,
+                upstream_error_code=(
+                    None if sensitive_realtime_request or is_search else failure_metadata.upstream_error_code
+                ),
                 bridge_stage=None if sensitive_realtime_request else failure_metadata.bridge_stage,
                 upstream_proxy_route_mode=None if sensitive_realtime_request else route_mode,
                 upstream_proxy_pool_id=None if sensitive_realtime_request else route_pool_id,

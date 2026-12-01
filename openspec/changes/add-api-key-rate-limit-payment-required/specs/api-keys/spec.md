@@ -22,7 +22,8 @@ The authenticated key is recorded by the proxy API-key dependencies
 (`validate_proxy_api_key` and `validate_required_proxy_api_key`), which guard
 the model-serving routes. Routes that authenticate through other dependencies
 (the self-service usage, reset-credit, and fleet endpoints) and WebSocket
-routes are out of scope and keep their statuses.
+routes are out of scope and keep their statuses. The standalone
+`POST /v1/search` route also keeps HTTP 429 so clients can honor `Retry-After`.
 
 #### Scenario: Default key keeps 429
 
