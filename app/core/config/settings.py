@@ -391,6 +391,8 @@ class Settings(BaseSettings):
     ollama_sidecar_models_cache_ttl_seconds: float = Field(default=60.0, ge=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
     proxy_request_budget_seconds: float = Field(default=600.0, gt=0)
+    proxy_search_requests_per_minute: int = Field(default=30, gt=0)
+    proxy_search_max_concurrent: int = Field(default=4, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_stream_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor)

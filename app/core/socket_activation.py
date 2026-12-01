@@ -14,8 +14,6 @@ import socket
 
 SD_LISTEN_FDS_START = 3
 
-_LISTEN_ENV_KEYS = ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES")
-
 
 class SocketActivationError(RuntimeError):
     """systemd passed descriptors that this server cannot serve on."""
@@ -30,8 +28,9 @@ def inherited_listen_socket() -> socket.socket | None:
     """
     listen_pid = os.environ.get("LISTEN_PID")
     listen_fds = os.environ.get("LISTEN_FDS")
-    for key in _LISTEN_ENV_KEYS:
-        os.environ.pop(key, None)
+    os.environ.pop("LISTEN_PID", None)
+    os.environ.pop("LISTEN_FDS", None)
+    os.environ.pop("LISTEN_FDNAMES", None)
     if listen_pid is None or listen_fds is None:
         return None
     try:

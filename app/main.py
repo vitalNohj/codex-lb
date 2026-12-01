@@ -124,6 +124,7 @@ from app.modules.opencode_go_sidecar import api as opencode_go_sidecar_api
 from app.modules.openrouter_sidecar import api as openrouter_sidecar_api
 from app.modules.orcarouter_sidecar import api as orcarouter_sidecar_api
 from app.modules.proxy import api as proxy_api
+from app.modules.proxy import search_api as proxy_search_api
 from app.modules.proxy.cap_partitioning import refresh_cap_partition
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeSessionCoordinator
 from app.modules.proxy.durable_bridge_repository import (
@@ -138,6 +139,7 @@ from app.modules.proxy.ring_membership import (
     RING_STALE_THRESHOLD_SECONDS,
     RingMembershipService,
 )
+from app.modules.proxy.search import SearchAdmission
 from app.modules.quota_feed import api as quota_feed_api
 from app.modules.quota_planner import api as quota_planner_api
 from app.modules.quota_planner.scheduler import build_quota_planner_scheduler
@@ -1079,6 +1081,7 @@ def create_app(*, static_dir: Path | None = None) -> FastAPI:
         lifespan=lifespan,
         swagger_ui_parameters={"persistAuthorization": True},
     )
+    app.state.search_admission = SearchAdmission()
     if settings.otel_enabled:
         from app.core.tracing.otel import init_tracing
 
@@ -1133,6 +1136,7 @@ def create_app(*, static_dir: Path | None = None) -> FastAPI:
     app.include_router(proxy_api.ws_router)
     app.include_router(proxy_api.wham_router)
     app.include_router(proxy_api.v1_router)
+    app.include_router(proxy_search_api.router)
     app.include_router(proxy_api.v1_ws_router)
     app.include_router(proxy_api.transcribe_router)
     app.include_router(proxy_api.files_router)

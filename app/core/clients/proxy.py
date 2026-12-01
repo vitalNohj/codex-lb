@@ -127,6 +127,8 @@ CODEX_INSTALLATION_ID_HEADER = "x-codex-installation-id"
 CODEX_TURN_METADATA_HEADER = "x-codex-turn-metadata"
 CODEX_ROUTING_HINT_HEADER = "x-codex-routing-hint"
 CODEX_LB_REQUIRED_CAPABILITY_HEADER = "x-codex-lb-required-capability"
+CODEX_ALPHA_SEARCH_PATH = "alpha/search"
+CODEX_ALPHA_SEARCH_REQUEST_KIND = "codex_control_alpha_search"
 CODEX_RESPONSES_LITE_HEADER = "x-openai-internal-codex-responses-lite"
 CODEX_RESPONSES_LITE_WEBSOCKET_METADATA_KEY = "ws_request_header_x_openai_internal_codex_responses_lite"
 
@@ -5670,8 +5672,9 @@ async def codex_control_request(
     error_code: str | None = None
     error_message: str | None = None
     payload_summary: dict[str, JsonValue] | None = None
-    sensitive_realtime_payload = effective_privacy_policy.redacts_sensitive_details
-    if not sensitive_realtime_payload and payload and content_type and "json" in content_type.lower():
+    is_search = normalized_path == CODEX_ALPHA_SEARCH_PATH
+    redact_payload = effective_privacy_policy.redacts_sensitive_details or is_search
+    if not redact_payload and payload and content_type and "json" in content_type.lower():
         with contextlib.suppress(Exception):
             decoded = json.loads(payload)
             if isinstance(decoded, dict):
@@ -5681,14 +5684,10 @@ async def codex_control_request(
         url=url,
         headers=upstream_headers,
         method=request_method,
-        payload_summary=(
-            "sensitive realtime payload redacted"
-            if sensitive_realtime_payload
-            else _summarize_json_payload(payload_summary or {})
-        ),
+        payload_summary="payload redacted" if redact_payload else _summarize_json_payload(payload_summary or {}),
         payload_json=(
             payload.decode("utf-8", errors="replace")
-            if not sensitive_realtime_payload and payload is not None and "upstream_payload" in settings.trace_channels
+            if not redact_payload and payload is not None and "upstream_payload" in settings.trace_channels
             else None
         ),
         privacy_policy=effective_privacy_policy,
@@ -5725,7 +5724,10 @@ async def codex_control_request(
             if status_code >= 400:
                 error_payload = await _codex_error_payload_from_response(response)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(status_code, error_payload)
+                retry_after = _safe_retry_after_header(_codex_response_headers(response)) if is_search else None
+                raise ProxyResponseError(
+                    status_code, error_payload, retry_after_seconds=_retry_after_seconds_from_header(retry_after)
+                )
             return CodexControlResponse(
                 status_code=status_code,
                 body=body,
@@ -5759,7 +5761,13 @@ async def codex_control_request(
             if resp.status >= 400:
                 error_payload = await _error_payload_from_raw_body(resp, body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(resp.status, error_payload, failure_phase="status")
+                retry_after = _safe_retry_after_header(resp.headers) if is_search else None
+                raise ProxyResponseError(
+                    resp.status,
+                    error_payload,
+                    failure_phase="status",
+                    retry_after_seconds=_retry_after_seconds_from_header(retry_after),
+                )
             return CodexControlResponse(
                 status_code=resp.status,
                 body=body,
@@ -5806,8 +5814,8 @@ async def codex_control_request(
                 method=request_method,
                 started_at=started_at,
                 status_code=status_code,
-                error_code=error_code,
-                error_message=error_message,
+                error_code="upstream_error" if is_search and error_code is not None else error_code,
+                error_message=None if is_search else error_message,
                 privacy_policy=effective_privacy_policy,
             )
         finally:

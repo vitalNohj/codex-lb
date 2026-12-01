@@ -885,7 +885,7 @@ async def test_codex_trace_summarize_forwards_payload_without_model_unchanged(as
 
 @pytest.mark.asyncio
 async def test_codex_alpha_search_forwards_request_and_response(async_client, monkeypatch):
-    await _import_account(async_client, "acc_codex_search", "codex-search@example.com")
+    account_id = await _import_account(async_client, "acc_codex_search", "codex-search@example.com")
     calls = []
     upstream_body = b'{"results":[{"title":"OpenAI","url":"https://openai.com/"}]}'
 
@@ -950,6 +950,10 @@ async def test_codex_alpha_search_forwards_request_and_response(async_client, mo
     ]
     assert isinstance(calls[0]["timeout_seconds"], float)
     assert calls[0]["timeout_seconds"] > 0
+    async with SessionLocal() as session:
+        row = (await session.scalars(select(RequestLog).where(RequestLog.account_id == account_id))).one()
+    assert row.request_kind == "codex_control_alpha_search"
+    assert row.status == "success"
 
 
 @pytest.mark.asyncio

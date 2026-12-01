@@ -21,7 +21,8 @@ Checks:
    outside ``app/core/config/settings.py``, except the allowlisted files, each
    capped at its recorded number of reading lines (error when a file exceeds
    its cap, so new reads in allowlisted files are caught). An allowlisted file
-   with fewer reads than its cap only warns (lower the cap).
+   with fewer reads than its cap only warns (lower the cap). The systemd
+   activation protocol gets a separate, exact-key exception.
 4. ``.env.example`` mentions no T2/T3/T4 field (error) — only bootstrap and
    topology settings belong in the operator-facing template.
 5. ``len(Settings.model_fields)`` stays within ``[settings_fields].max`` in
@@ -163,6 +164,21 @@ def check_t3_dashboard_home(
     return report
 
 
+def _socket_activation_protocol_refs(tree: ast.AST) -> set[ast.Attribute]:
+    # systemd sd_listen_fds passes one-shot metadata, not application settings.
+    refs: set[ast.Attribute] = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(
+                func=ast.Attribute(
+                    value=ast.Attribute(value=ast.Name(id="os"), attr="environ") as ref, attr="get" | "pop"
+                ),
+                args=[ast.Constant(value="LISTEN_PID" | "LISTEN_FDS" | "LISTEN_FDNAMES"), *_],
+            ):
+                refs.add(ref)
+    return refs
+
+
 def _env_read_lines(source: str, filename: str) -> list[int]:
     """Line numbers of ``os.environ`` / ``os.getenv`` / ``dotenv_values`` references."""
     try:
@@ -180,10 +196,11 @@ def _env_read_lines(source: str, filename: str) -> list[int]:
             for alias in node.names:
                 if alias.name == "os" and alias.asname:
                     os_names.add(alias.asname)
+    protocol_refs = _socket_activation_protocol_refs(tree) if filename == "app/core/socket_activation.py" else set()
     lines: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in {"environ", "getenv"}:
-            if isinstance(node.value, ast.Name) and node.value.id in os_names:
+            if node not in protocol_refs and isinstance(node.value, ast.Name) and node.value.id in os_names:
                 lines.add(node.lineno)
         elif isinstance(node, ast.Attribute) and node.attr == "dotenv_values":
             lines.add(node.lineno)

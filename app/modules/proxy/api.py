@@ -56,6 +56,7 @@ from app.core.clients.orcarouter_sidecar import OrcaRouterSidecarClient, get_orc
 from app.core.clients.proxy import (
     _SSE_SEPARATOR_OVERLAP,
     CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE,
+    CODEX_ALPHA_SEARCH_PATH,
     CODEX_LB_REQUIRED_CAPABILITY_HEADER,
     MAX_SSE_EVENT_BYTES,
     CodexControlRequestPrivacyPolicy,
@@ -1143,7 +1144,9 @@ async def _codex_control_proxy(
     except ProxyResponseError as exc:
         if adapter.privacy_policy is CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME:
             return _realtime_call_error_response(request, status_code=exc.status_code)
-        return _logged_error_json_response(request, exc.status_code, exc.payload)
+        return _logged_error_json_response(
+            request, exc.status_code, exc.payload, redact_error=path == CODEX_ALPHA_SEARCH_PATH
+        )
     except Exception:
         if adapter.privacy_policy is not CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME:
             raise
@@ -1225,13 +1228,13 @@ async def codex_safety_arc(
     return await _codex_control_proxy(request, "safety/arc", context, api_key)
 
 
-@router.post("/alpha/search")
+@router.post(f"/{CODEX_ALPHA_SEARCH_PATH}")
 async def codex_alpha_search(
     request: Request,
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
-    return await _codex_control_proxy(request, "alpha/search", context, api_key)
+    return await _codex_control_proxy(request, CODEX_ALPHA_SEARCH_PATH, context, api_key)
 
 
 @router.get("/agent-identities/jwks")
@@ -9953,6 +9956,7 @@ def _logged_error_json_response(
     *,
     headers: Mapping[str, str] | None = None,
     pool_usage_exhausted: bool = False,
+    redact_error: bool = False,
 ) -> JSONResponse:
     if isinstance(content, OpenAIErrorEnvelopeModel):
         public_content: Mapping[str, JsonValue] | OpenAIErrorEnvelope = content.model_dump(
@@ -9983,8 +9987,8 @@ def _logged_error_json_response(
         logger,
         request,
         status_code,
-        code,
-        message,
+        "upstream_error" if redact_error else code,
+        None if redact_error else message,
         category="proxy_error_response",
     )
     # codeql[py/stack-trace-exposure] This is an OpenAI-compatible proxy boundary:

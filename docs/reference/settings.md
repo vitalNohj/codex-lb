@@ -7,7 +7,7 @@ Regenerate with `uv run python scripts/generate_settings_reference.py`;
 `tests/unit/test_settings_reference.py` fails when this page drifts from
 `app/core/config/settings.py`.
 
-codex-lb currently exposes 148 settings. Every setting is an environment
+codex-lb currently exposes 150 settings. Every setting is an environment
 variable, normally with the `CODEX_LB_` prefix (process environment or `.env` /
 `.env.local` next to the process); aliased settings list every accepted name.
 All defaults work with zero configuration —
@@ -165,6 +165,8 @@ anything else belongs in `app/core/config/settings.py`.
 | `CODEX_LB_PROXY_OVERLOAD_ISOLATION_SECONDS` | T3 (dashboard) | `int` | `1800` |
 | `CODEX_LB_PROXY_REQUEST_BUDGET_SECONDS` | T3 (dashboard) | `float` | `600.0` |
 | `CODEX_LB_PROXY_RESPONSE_CREATE_LIMIT` | T1 | `int` | `256` |
+| `CODEX_LB_PROXY_SEARCH_MAX_CONCURRENT` | T1 | `int` | `4` |
+| `CODEX_LB_PROXY_SEARCH_REQUESTS_PER_MINUTE` | T1 | `int` | `30` |
 | `CODEX_LB_PROXY_UNAUTHENTICATED_CLIENT_CIDRS` | T1 | `list[str]` | `[]` |
 
 ## OAuth

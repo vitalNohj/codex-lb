@@ -70,7 +70,9 @@ max_items = 5
 # proxy_continuity_owner_hold_seconds (#130). Lower it when fields are removed.
 # 147 -> 148 upstream websocket max age: deployment-specific proxy lifetimes
 # can be shorter than the provider's 60-minute limit; rotate before either cap.
-max = 148
+# 148 -> 150 adds the per-key rate and concurrency capacities for subscription
+# web search. They are instance-local limits, not dashboard behavior switches.
+max = 150
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and
@@ -111,6 +113,7 @@ allowed = [
   "flake.lock",
   "flake.nix",
   "frontend",
+  "integrations",
   "mkdocs.yml",
   "openspec",
   "pyproject.toml",

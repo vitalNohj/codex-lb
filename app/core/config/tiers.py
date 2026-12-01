@@ -48,6 +48,8 @@ SETTING_TIERS: Final[dict[str, Tier]] = {
     "upstream_connect_timeout_seconds": "T3",
     "upstream_websocket_trust_env": "T1",
     "proxy_request_budget_seconds": "T3",
+    "proxy_search_requests_per_minute": "T1",
+    "proxy_search_max_concurrent": "T1",
     "http_responses_stream_request_budget_seconds": "T3",
     "compact_request_budget_seconds": "T3",
     "stream_idle_timeout_seconds": "T3",
