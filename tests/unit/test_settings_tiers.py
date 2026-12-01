@@ -212,6 +212,26 @@ def test_env_read_detection_flags_every_form_and_skips_settings_module(tmp_path:
     assert flagged == ["app/a.py:3", "app/a.py:4", "app/b.py:3", "app/c.py:3", "app/d.py:3", "app/e.py:3", "app/e.py:4"]
 
 
+def test_systemd_exception_is_limited_to_activation_protocol(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "app/core/socket_activation.py",
+        "import os\n"
+        "pid = os.environ.get('LISTEN_PID')\n"
+        "fds = os.environ.get('LISTEN_FDS')\n"
+        "os.environ.pop('LISTEN_FDNAMES', None)\n"
+        "other = os.environ.get('LISTEN_PID') or os.environ.get('CODEX_LB_OTHER')\n"
+        "environ = os.environ\n",
+    )
+    _write(tmp_path, "app/other.py", "import os\npid = os.environ.get('LISTEN_PID')\n")
+    report = checker.check_env_reads(tmp_path / "app", tmp_path, checker.ENV_READ_ALLOWLIST)
+    assert [message.split(": reads")[0] for message in report.errors] == [
+        "app/core/socket_activation.py:5",
+        "app/core/socket_activation.py:6",
+        "app/other.py:2",
+    ]
+
+
 def test_env_read_allowlist_suppresses_errors_and_stale_entry_warns(tmp_path: Path) -> None:
     _write(tmp_path, "app/legacy.py", "import os\n\nvalue = os.getenv('A')\n")
     _write(tmp_path, "app/fixed.py", "value = 1\n")
