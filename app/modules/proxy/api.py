@@ -226,6 +226,7 @@ from app.modules.api_keys.service import (
 from app.modules.api_keys.visibility import (
     api_key_can_use_reset_credits,
     api_key_is_shared,
+    api_key_lists_discovered_models,
     api_key_visibility,
 )
 from app.modules.claude_sidecar.schemas import AnthropicOAuthUsageResponse
@@ -4895,8 +4896,13 @@ async def _build_models_response_body(
     stars = await _full_model_stars()
     routing_entry_tuple = apply_full_model_stars(tuple(routing_entries), stars) if stars else tuple(routing_entries)
 
+    # A shared key is shown only what the owner set up: pinned full models and
+    # the strip-prefix ids that name them. Discovery still supplies their
+    # metadata, but a discovered-only id never joins that key's catalog.
+    lists_discovered_models = api_key_lists_discovered_models(api_key)
     if sidecar_config is not None and sidecar_config.enabled:
         discovered_models = await ClaudeSidecarClient(sidecar_config).list_models_cached()
+        listed_discovered_ids = tuple(model.id for model in discovered_models) if lists_discovered_models else ()
         created_by_model = {model.id: model.created for model in discovered_models}
         raw_by_model = {model.id: model.raw for model in discovered_models}
         owner_by_model = {model.id: model.owned_by for model in discovered_models}
@@ -4905,7 +4911,7 @@ async def _build_models_response_body(
         pinned_full_models = {full.strip().lower() for full in sidecar_config.full_models}
         for slug in _sidecar_advertised_model_ids(
             sidecar_config.full_models,
-            discovered_ids=tuple(model.id for model in discovered_models),
+            discovered_ids=listed_discovered_ids,
         ):
             decision = resolve_sidecar_route(slug, routing_entry_tuple)
             if decision is None or decision.provider != "claude":
@@ -4951,7 +4957,7 @@ async def _build_models_response_body(
             )
         upstream_ids: list[str] = []
         seen_upstream: set[str] = set()
-        for raw_id in (*(model.id for model in discovered_models), *sidecar_config.full_models):
+        for raw_id in (*listed_discovered_ids, *sidecar_config.full_models):
             upstream_key = raw_id.strip().lower()
             if not upstream_key or upstream_key in seen_upstream:
                 continue

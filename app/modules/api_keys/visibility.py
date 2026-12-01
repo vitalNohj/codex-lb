@@ -24,6 +24,15 @@ above: it sees only its own usage, limits and expiry. Every grant is off and
 the endpoints that only describe the owner's pool (fleet, quota feed, reset
 credits, warmup, pooled OAuth usage) refuse it outright. Its stored usage
 sections are kept, so turning the toggle off restores them.
+
+A shared key's model listings (``/v1/models`` in both shapes and
+``/backend-api/codex/models``) show only models the owner set up on purpose:
+each integration's pinned full models and the strip-prefix ids that name them,
+configured aliases, the Codex registry and enabled model-source models. A model
+an integration only discovered upstream (CLIProxyAPI's catalog) is left out,
+and so is any id derived only from one. The key's allowed models and the
+priced-models filter still narrow that list. This governs listing only: a
+shared key that asks for a discovered model by name is routed to it as before.
 """
 
 from __future__ import annotations
@@ -74,6 +83,17 @@ def api_key_is_shared(api_key: ApiKeyData) -> bool:
     """The one shared-key check: a shared key sees only itself."""
 
     return bool(api_key.is_shared)
+
+
+def api_key_lists_discovered_models(api_key: ApiKeyData | None) -> bool:
+    """Whether a model listing may show models an integration only discovered.
+
+    False for a shared key, which is shown only explicitly set-up models.
+    The dashboard and unauthenticated listings (``api_key`` is ``None``) and
+    every other key see discovered models as before.
+    """
+
+    return api_key is None or not api_key_is_shared(api_key)
 
 
 def api_key_can_use_reset_credits(api_key: ApiKeyData) -> bool:
