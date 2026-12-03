@@ -7,3 +7,4 @@
 
 - [x] Reproduce the failing warm route on the base, with raw, manual pause, healthy and new-affinity controls.
 - [x] Add coverage for time and freshness boundaries, scope and model filters, owner retention, payload preservation, and automatic refill.
+- [x] Verify mixed-window refill hints and that an exhausted lane used by a prior continuation remains available for that owner after an independent turn forks.

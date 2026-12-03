@@ -2214,6 +2214,7 @@ def _http_bridge_session_reusable_for_request(
     key: "_HTTPBridgeSessionKey",
     incoming_turn_state: str | None,
     previous_response_id: str | None,
+    has_soft_quota_fork: bool = False,
 ) -> bool:
     if session.upstream_control.retire_after_drain:
         return False
@@ -2223,7 +2224,8 @@ def _http_bridge_session_reusable_for_request(
         return True
     if previous_response_id is not None:
         return True
-    return not session.codex_session
+    # A quota fork can preserve a promoted lane, but cannot reuse it for this turn.
+    return not session.codex_session or has_soft_quota_fork
 
 
 def _http_bridge_session_matches_preferred_account(
@@ -2252,6 +2254,7 @@ def _http_bridge_session_reusable_for_lookup(
     service_tier_supported: bool,
     allow_closed_admission_handoff: bool,
     session_key_quarantined: bool,
+    has_soft_quota_fork: bool = False,
 ) -> bool:
     if session.quarantined and not session_key_quarantined:
         # The quarantine registry TTL is the source of truth
@@ -2279,6 +2282,7 @@ def _http_bridge_session_reusable_for_lookup(
             key=key,
             incoming_turn_state=incoming_turn_state,
             previous_response_id=previous_response_id,
+            has_soft_quota_fork=has_soft_quota_fork,
         )
         and _http_bridge_session_matches_preferred_account(
             session=session,
@@ -3617,8 +3621,8 @@ def _http_bridge_short_window_quota_fork_key(
         request_is_movable is None
         or key.affinity_kind not in {"prompt_cache", _SHORT_WINDOW_QUOTA_FORK}
         or key.strength != "soft"
-        or session.codex_session
         or session.account.status == AccountStatus.REAUTH_REQUIRED
+        or not _http_bridge_models_compatible(session.request_model, model)
         or not get_routing_availability_cache().has_long_primary_exhaustion(
             session.account.id, now=clock_for(service).time()
         )

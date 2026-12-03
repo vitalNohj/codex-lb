@@ -10,7 +10,7 @@ import pytest
 from app.core.cache.invalidation import get_cache_invalidation_poller
 from app.core.openai.model_registry import ModelRegistry
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
-from app.db.models import AccountStatus
+from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.proxy import service as proxy_module
 from app.modules.proxy.account_cache import get_account_selection_cache
@@ -46,12 +46,16 @@ pytestmark = pytest.mark.integration
         (True, "scope"),
         (True, "model"),
         (True, "all-exhausted"),
+        (True, "mixed-refill"),
+        (True, "mixed-refill-weekly-first"),
         (True, "weekly-unusable"),
         (True, "single-account"),
+        (True, "promoted-original"),
+        (True, "promoted-substitute"),
     ],
     ids=lambda value: ("bridge" if value else "raw") if isinstance(value, bool) else value,
 )
-async def test_native_short_window_with_soft_affinity(async_client, monkeypatch, bridge, case):
+async def test_native_short_window_with_soft_affinity(async_client, app_instance, monkeypatch, bridge, case):
     first = await _import_account(async_client, "account_a", "a@example.com")
     second = await _import_account(async_client, "account_b", "b@example.com")
     dashboard = _make_dashboard_settings()
@@ -63,7 +67,9 @@ async def test_native_short_window_with_soft_affinity(async_client, monkeypatch,
     monkeypatch.setattr(time, "time", lambda: wall_time)
     reset_at = wall_time + 7200
 
-    async def sample(account_id: str, primary: float, weekly: float | None, *, reset: int | None) -> None:
+    async def sample(
+        account_id: str, primary: float, weekly: float | None, *, reset: int | None, weekly_reset: int | None = None
+    ) -> None:
         async with SessionLocal() as session:
             usage = UsageRepository(session)
             recorded_at = datetime.fromtimestamp(wall_time, timezone.utc).replace(tzinfo=None)
@@ -76,7 +82,7 @@ async def test_native_short_window_with_soft_affinity(async_client, monkeypatch,
                 recorded_at=recorded_at,
                 window="secondary",
                 window_minutes=None if weekly is None else 10080,
-                reset_at=None if weekly is None else wall_time + 5 * 86400,
+                reset_at=None if weekly is None else (weekly_reset or wall_time + 5 * 86400),
             )
         # Run the real callback that refreshes the usage view on every replica.
         get_account_selection_cache().invalidate()
@@ -146,6 +152,35 @@ async def test_native_short_window_with_soft_affinity(async_client, monkeypatch,
     assert seed.status_code == 200, seed.text
     assert attempts == ["account_a"]
 
+    async def continue_on(response, response_id):
+        result = await async_client.post(
+            "/v1/responses",
+            headers={**headers, "x-codex-turn-state": response.headers["x-codex-turn-state"]},
+            json={**payload, "previous_response_id": response_id},
+        )
+        assert result.status_code == 200, result.text
+        assert messages[-1]["previous_response_id"] == response_id
+        return result
+
+    async def promote_local_owner(response, response_id, owner):
+        service = app_instance.state.proxy_service
+        lane = next(session for session in service._http_bridge_sessions.values() if session.account.id == owner)
+        assert not lane.codex_session
+
+        async def lookup_without_durable_alias(**_kwargs):
+            return None
+
+        # A live local alias can resolve before another store exposes a durable alias.
+        with monkeypatch.context() as patch:
+            patch.setattr(service._durable_bridge, "lookup_request_targets", lookup_without_durable_alias)
+            result = await continue_on(response, response_id)
+        assert lane.codex_session
+        return lane, result
+
+    if case == "promoted-original":
+        original_lane, promoted_original = await promote_local_owner(seed, "account_a_1", first)
+        assert attempts == ["account_a", "account_a"]
+
     first_reset = {"at-one-hour": wall_time + 3600, "over-one-hour": wall_time + 3601, "unknown-reset": None}.get(
         case, reset_at
     )
@@ -153,6 +188,16 @@ async def test_native_short_window_with_soft_affinity(async_client, monkeypatch,
         await sample(first, 100.0, None if case == "weekly-unusable" else 31.0, reset=first_reset)
     if case in {"all-exhausted", "weekly-unusable"}:
         await sample(second, 100.0, 100.0 if case == "weekly-unusable" else 45.0, reset=wall_time + 5400)
+    weekly_refill = {"mixed-refill": wall_time + 5 * 86400, "mixed-refill-weekly-first": wall_time + 1800}.get(case)
+    if weekly_refill is not None:
+        # This account is already in its ordinary upstream quota cooldown.
+        async with SessionLocal() as session:
+            account = await session.get(Account, second)
+            assert account is not None
+            account.status = AccountStatus.QUOTA_EXCEEDED
+            account.reset_at = weekly_refill
+            await session.commit()
+        await sample(second, 30.0, 100.0, reset=wall_time + 900, weekly_reset=weekly_refill)
     if case == "stale-exhaustion":
         wall_time += usage_freshness_horizon_seconds() + 1
     if case == "paused":
@@ -163,21 +208,43 @@ async def test_native_short_window_with_soft_affinity(async_client, monkeypatch,
     follow_up = await async_client.post("/v1/responses", headers=headers, json=payload)
 
     assert (await _get_account(first)).status == (AccountStatus.PAUSED if case == "paused" else AccountStatus.ACTIVE)
-    if case in {"all-exhausted", "weekly-unusable", "scope", "model"}:
+    if case in {"all-exhausted", "weekly-unusable", "scope", "model"} or weekly_refill is not None:
         assert follow_up.status_code == 429, follow_up.text
         error = follow_up.json()["error"]
         assert error["code"] == "usage_limit_reached"
         expected_reset = {"all-exhausted": wall_time + 5400, "weekly-unusable": None}.get(case, reset_at)
+        if weekly_refill is not None:
+            expected_reset = min(reset_at, weekly_refill)
         assert error.get("resets_at") == expected_reset
         assert dials == attempts == ["account_a"]
         return
 
     assert follow_up.status_code == 200, follow_up.text
+    if case == "promoted-original":
+        assert attempts == ["account_a", "account_a", "account_b"]
+        assert not original_lane.closed
+        await continue_on(promoted_original, "account_a_2")
+        assert attempts == ["account_a", "account_a", "account_b", "account_a"]
+        assert dials == ["account_a", "account_b"]
+        return
     preserve_warm_account = {"healthy", "unknown-reset", "stale-exhaustion", "at-one-hour", "single-account"}
     expected = "account_a" if case in preserve_warm_account else "account_b"
     assert attempts == ["account_a", expected]
     if bridge:
         assert dials == (["account_a"] if expected == "account_a" else ["account_a", "account_b"])
+    if case == "promoted-substitute":
+        substitute_lane, promoted_substitute = await promote_local_owner(follow_up, "account_b_1", second)
+        assert attempts == ["account_a", "account_b", "account_b"]
+        await sample(second, 100.0, 45.0, reset=wall_time + 5400)
+        failed = await async_client.post("/v1/responses", headers=headers, json=payload)
+        assert failed.status_code == 429, failed.text
+        assert failed.json()["error"]["code"] == "usage_limit_reached"
+        assert attempts == ["account_a", "account_b", "account_b"]
+        assert not substitute_lane.closed
+        await continue_on(promoted_substitute, "account_b_2")
+        assert attempts == ["account_a", "account_b", "account_b", "account_b"]
+        assert dials == ["account_a", "account_b"]
+        return
     if not (bridge and case == "exhausted"):
         return
 

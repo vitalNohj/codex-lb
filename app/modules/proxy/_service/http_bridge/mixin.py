@@ -500,7 +500,7 @@ class _HTTPBridgeMixin(
         old_account_id: str | None = None
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
-        model_transition_parent_key: _HTTPBridgeSessionKey | None = None
+        fork_parent_key: _HTTPBridgeSessionKey | None = None
 
         def bind_account_neutral_recovery_owner(session: _HTTPBridgeSession) -> None:
             nonlocal preferred_account_id
@@ -514,19 +514,14 @@ class _HTTPBridgeMixin(
                 ("local account-neutral recovery", session.account.id),
             )
 
-        def fork_exhausted_soft_session(session: _HTTPBridgeSession) -> bool:
-            nonlocal key, durable_lookup, affinity, model_transition_parent_key
-            if incoming_turn_state or incoming_session_key or initial_session_key:
-                return False
+        def exhausted_soft_fork_for(session: _HTTPBridgeSession | None) -> _HTTPBridgeSessionKey | None:
+            if session is None or session.closed or incoming_turn_state or incoming_session_key or initial_session_key:
+                return None
             if previous_response_id is not None or preferred_account_id is not None:
-                return False
-            fork_key = _http_bridge_short_window_quota_fork_key(
+                return None
+            return _http_bridge_short_window_quota_fork_key(
                 self, key, session, short_window_reroute_safe, request_model, request_service_tier
             )
-            if fork_key is None:
-                return False
-            model_transition_parent_key, key, durable_lookup, affinity = key, fork_key, None, _AffinityPolicy()
-            return True
 
         while True:
             account_neutral_recovery = is_http_bridge_account_neutral_replay(
@@ -596,7 +591,7 @@ class _HTTPBridgeMixin(
                             self._http_bridge_turn_state_index.pop(alias_index_key, None)
                             key = _HTTPBridgeSessionKey("turn_state_header", incoming_turn_state, api_key_id)
                         elif not _http_bridge_models_compatible(alias_session.request_model, request_model):
-                            model_transition_rebind, model_transition_parent_key = True, alias_key
+                            model_transition_rebind, fork_parent_key = True, alias_key
                             if is_http_bridge_account_neutral_replay(
                                 kind=alias_key.affinity_kind,
                                 key=alias_key.affinity_key,
@@ -669,7 +664,7 @@ class _HTTPBridgeMixin(
                                 previous_session.request_model, request_model
                             ):
                                 model_transition_rebind = True
-                                model_transition_parent_key = previous_key
+                                fork_parent_key = previous_key
                                 if previous_key is not None and is_http_bridge_account_neutral_replay(
                                     kind=previous_key.affinity_kind,
                                     key=previous_key.affinity_key,
@@ -714,6 +709,7 @@ class _HTTPBridgeMixin(
                 retained_handoff = bool(
                     existing and existing.closed and _http_bridge_session_has_admission_waiter(existing)
                 )
+                quota_fork = exhausted_soft_fork_for(existing)
                 reusable = (
                     not force_goal_restart_account_reselection
                     and existing is not None
@@ -728,6 +724,7 @@ class _HTTPBridgeMixin(
                         service_tier_supported=_http_bridge_compatible(existing, request_model, request_service_tier),
                         allow_closed_admission_handoff=retained_handoff,
                         session_key_quarantined=_http_bridge_session_key_quarantined(self, existing.key),
+                        has_soft_quota_fork=quota_fork is not None,
                     )
                 )
                 fork_key = _http_bridge_parallel_fork_key(
@@ -746,7 +743,7 @@ class _HTTPBridgeMixin(
                 if fork_key is not None:
                     if existing is not None:
                         bind_account_neutral_recovery_owner(existing)
-                    model_transition_parent_key = key
+                    fork_parent_key = key
                     key = fork_key
                     durable_lookup = None
                     force_durable_takeover_after_detach = False
@@ -772,7 +769,8 @@ class _HTTPBridgeMixin(
                     assert existing is not None
                     current_instance = settings.http_responses_session_bridge_instance_id
                     if _durable_bridge_lookup_allows_local_reuse(durable_lookup, current_instance=current_instance):
-                        if not retained_handoff and fork_exhausted_soft_session(existing):
+                        if quota_fork is not None:
+                            fork_parent_key, key, durable_lookup, affinity = key, quota_fork, None, _AffinityPolicy()
                             continue
                         existing.api_key = api_key
                         existing.request_model = request_model
@@ -1232,7 +1230,7 @@ class _HTTPBridgeMixin(
                                 previous_session.request_model, request_model
                             ):
                                 model_transition_rebind = True
-                                model_transition_parent_key = previous_key
+                                fork_parent_key = previous_key
                                 if is_http_bridge_account_neutral_replay(
                                     kind=previous_key.affinity_kind,
                                     key=previous_key.affinity_key,
@@ -1325,7 +1323,7 @@ class _HTTPBridgeMixin(
                         _plan_http_bridge_lru_capacity_closes(
                             self,
                             max_sessions=max_sessions,
-                            model_transition_parent_key=model_transition_parent_key,
+                            model_transition_parent_key=fork_parent_key,
                             sessions_to_close_before_create=sessions_to_close_before_create,
                         )
                         if (
@@ -1454,13 +1452,14 @@ class _HTTPBridgeMixin(
                 )
                 if fork_key is not None:
                     bind_account_neutral_recovery_owner(session)
-                    model_transition_parent_key, key = key, fork_key
+                    fork_parent_key, key = key, fork_key
                     durable_lookup = None
                     force_durable_takeover_after_detach = False
                     locally_owned_fork_key = _http_bridge_locally_owned_fork_key(
                         fork_key, forwarded_request, forwarded_original_request_unanchored
                     )
                     continue
+                quota_fork = exhausted_soft_fork_for(session)
                 if (
                     not force_goal_restart_account_reselection
                     and not session.closed
@@ -1472,6 +1471,7 @@ class _HTTPBridgeMixin(
                         key=key,
                         incoming_turn_state=incoming_turn_state,
                         previous_response_id=previous_response_id,
+                        has_soft_quota_fork=quota_fork is not None,
                     )
                     and _http_bridge_session_matches_preferred_account(
                         session=session,
@@ -1482,7 +1482,8 @@ class _HTTPBridgeMixin(
                 ):
                     current_instance = settings.http_responses_session_bridge_instance_id
                     if _durable_bridge_lookup_allows_local_reuse(durable_lookup, current_instance=current_instance):
-                        if fork_exhausted_soft_session(session):
+                        if quota_fork is not None:
+                            fork_parent_key, key, durable_lookup, affinity = key, quota_fork, None, _AffinityPolicy()
                             continue
                         session.api_key = api_key
                         session.request_model = request_model

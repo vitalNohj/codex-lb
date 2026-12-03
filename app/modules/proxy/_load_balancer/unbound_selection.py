@@ -155,6 +155,7 @@ async def run_unbound_selection_path(
         attempt += 1
         probe_reservation: ProbeReservation | None = None
         probe_reservation_invalidated = False
+        skipped_refill_at: int | None = None
         async with owner._runtime_lock:
             selection_now = owner._clock.time()
             states, account_map = owner._prepare_sticky_selection_states(
@@ -177,16 +178,16 @@ async def run_unbound_selection_path(
                     observation = primary_window_exhaustion(selection_inputs.latest_primary.get(account_id), secondary)
                     if observation is not None and observation.is_long(selection_now):
                         exhausted[account_id] = observation.refill_at(secondary, now=selection_now)
+                # A 5h refill is useful only if the independent weekly window has capacity.
+                skipped_refill_at = min((refill for refill in exhausted.values() if refill is not None), default=None)
                 if exhausted and len(exhausted) == len(eligible) and allow_usage_exhaustion_error:
-                    # A 5h refill is useful only if the independent weekly window has capacity.
-                    resets_at = min((refill for refill in exhausted.values() if refill is not None), default=None)
                     return UnboundSelectionOutcome(
                         selection_inputs=selection_inputs,
                         selected_snapshot=None,
                         selected_lease=None,
                         error_message="Usage limit reached",
                         error_code=USAGE_LIMIT_REACHED,
-                        resets_at=resets_at,
+                        resets_at=skipped_refill_at,
                     )
                 # These are per-request filters, not persisted cooldown states.
                 states = [state for state in states if state.account_id not in exhausted]
@@ -382,6 +383,9 @@ async def run_unbound_selection_path(
                 error_message = result.error_message
                 selection_error_code = result.error_code or selection_error_code
                 selection_resets_at = result.resets_at or selection_resets_at
+                if result.error_code == USAGE_LIMIT_REACHED and skipped_refill_at is not None:
+                    # Once both groups are known to be quota blocked, include the excluded 5h refills.
+                    selection_resets_at = min(skipped_refill_at, result.resets_at or skipped_refill_at)
 
         if probe_reservation_invalidated:
             selected_snapshot = None
