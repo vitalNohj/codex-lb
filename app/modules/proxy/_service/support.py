@@ -22,7 +22,7 @@ from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
 )
 from app.core.clock import REAL_CLOCK, Clock, Scheduler
-from app.core.config.settings import get_settings
+from app.core.config.settings import Settings, get_settings
 from app.core.conversation.headers import extract_conversation_id
 from app.core.errors import OpenAIErrorDetail, OpenAIErrorEnvelope, OpenAIErrorParam, openai_error
 from app.core.openai.model_registry import get_model_registry
@@ -2008,13 +2008,17 @@ def _api_key_fair_share_threshold_pct_from_settings(settings: object) -> int:
     """Resolve the fair-share congestion threshold, tolerating stale snapshots.
 
     Cached settings snapshots taken before the field existed lack it; fall
-    back to the live settings object the same way the stream recovery reserve
-    resolution in ``ProxyService`` does.
+    back to the live settings object the same way as for the stream recovery reserve.
     """
     threshold = getattr(settings, "proxy_api_key_fair_share_congestion_threshold_pct", None)
     if threshold is None:
         return get_settings().proxy_api_key_fair_share_congestion_threshold_pct
     return int(threshold)
+
+
+def _stream_recovery_reserve_slots(settings: object, get_fallback: Callable[[], Settings]) -> int:
+    reserve = getattr(settings, "proxy_account_stream_recovery_reserve", None)
+    return get_fallback().proxy_account_stream_recovery_reserve if reserve is None else cast(int, reserve)
 
 
 def _selection_api_key_fair_share_threshold_pct(

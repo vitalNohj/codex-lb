@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Generic, Protocol, TypeVar
 
 from app.core.balancer import (
+    USAGE_LIMIT_REACHED,
     AccountState,
     ResetPreferenceWindow,
     RoutingCostsByAccount,
@@ -37,7 +38,7 @@ from app.modules.proxy._load_balancer.types import (
     ProbeReservation,
     RuntimeState,
 )
-from app.modules.proxy.account_cache import AccountSelectionCache
+from app.modules.proxy.account_cache import AccountSelectionCache, primary_window_exhaustion
 from app.modules.proxy.fair_share import (
     API_KEY_STREAM_FAIR_SHARE_ERROR_CODE,
     fair_share_denial_message,
@@ -84,6 +85,7 @@ class UnboundSelectionRequest(Generic[SelectionInputsT]):
     api_key_stream_fair_share_threshold_pct: int = 0
     # Requested model; scopes the per-model latency cohort weight of fresh draws.
     model: str | None = None
+    avoid_long_primary_exhaustion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +164,32 @@ async def run_unbound_selection_path(
                 routing_tunables=routing_tunables,
                 model=request.model,
             )
+            if request.avoid_long_primary_exhaustion:
+                eligible = [
+                    state for state in states if state.status not in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED)
+                ]
+                exhausted: dict[str, int | None] = {}
+                for state in eligible:
+                    if state.ignore_standard_quota or state.status == AccountStatus.REAUTH_REQUIRED:
+                        continue
+                    account_id = state.account_id
+                    secondary = selection_inputs.latest_secondary.get(account_id)
+                    observation = primary_window_exhaustion(selection_inputs.latest_primary.get(account_id), secondary)
+                    if observation is not None and observation.is_long(selection_now):
+                        exhausted[account_id] = observation.refill_at(secondary, now=selection_now)
+                if exhausted and len(exhausted) == len(eligible) and allow_usage_exhaustion_error:
+                    # A 5h refill is useful only if the independent weekly window has capacity.
+                    resets_at = min((refill for refill in exhausted.values() if refill is not None), default=None)
+                    return UnboundSelectionOutcome(
+                        selection_inputs=selection_inputs,
+                        selected_snapshot=None,
+                        selected_lease=None,
+                        error_message="Usage limit reached",
+                        error_code=USAGE_LIMIT_REACHED,
+                        resets_at=resets_at,
+                    )
+                # These are per-request filters, not persisted cooldown states.
+                states = [state for state in states if state.account_id not in exhausted]
             effective_routing_costs = (
                 routing_costs_by_account_id
                 if routing_costs_by_account_id is not None

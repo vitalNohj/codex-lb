@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 import anyio
@@ -13,8 +15,12 @@ from app.core.cache.invalidation import (
     NAMESPACE_ACCOUNT_SELECTION,
     get_cache_invalidation_poller,
 )
-from app.db.models import Account, AccountStatus
+from app.core.clock import clock_for
+from app.core.usage import SIBLING_FETCH_MARGIN_SECONDS, is_primary_window_minutes, is_weekly_window_minutes
+from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
+from app.db.models import Account, AccountStatus, AdditionalUsageHistory, UsageHistory
 from app.db.session import SessionLocal, close_session
+from app.modules.usage.repository import UsageRepository
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -96,6 +102,51 @@ _ROUTING_UNAVAILABLE_STATUSES = frozenset(
 )
 
 
+def _usage_sample_epoch(recorded_at: datetime) -> float:
+    return (recorded_at if recorded_at.tzinfo is not None else recorded_at.replace(tzinfo=timezone.utc)).timestamp()
+
+
+@dataclass(frozen=True, slots=True)
+class PrimaryWindowExhaustion:
+    reset_at: int
+    sampled_at: float
+
+    def is_long(self, now: float) -> bool:
+        return self.reset_at - now > 3600 and now - self.sampled_at <= usage_freshness_horizon_seconds()
+
+    def refill_at(self, secondary: UsageHistory | AdditionalUsageHistory | None, *, now: float) -> int | None:
+        # A missing-window placeholder is not evidence of weekly headroom.
+        if (
+            isinstance(secondary, UsageHistory)
+            and is_weekly_window_minutes(secondary.window_minutes)
+            and secondary.reset_at is not None
+            and 0.0 <= secondary.used_percent < 100.0
+            and now - _usage_sample_epoch(secondary.recorded_at) <= usage_freshness_horizon_seconds()
+        ):
+            return self.reset_at
+        return None
+
+
+def primary_window_exhaustion(
+    primary: UsageHistory | AdditionalUsageHistory | None,
+    secondary: UsageHistory | AdditionalUsageHistory | None,
+) -> PrimaryWindowExhaustion | None:
+    """A confirmed subscription 5h exhaustion, not a pressure score or a runtime cooldown."""
+    if (
+        not isinstance(primary, UsageHistory)
+        or not is_primary_window_minutes(primary.window_minutes)
+        or not math.isfinite(primary.used_percent)
+        or primary.used_percent < 100.0
+        or primary.reset_at is None
+    ):
+        return None
+    sampled_at = _usage_sample_epoch(primary.recorded_at)
+    if secondary is not None and _usage_sample_epoch(secondary.recorded_at) - sampled_at > SIBLING_FETCH_MARGIN_SECONDS:
+        # A later fetch no longer reports this 5h window.
+        return None
+    return PrimaryWindowExhaustion(reset_at=primary.reset_at, sampled_at=sampled_at)
+
+
 class RoutingAvailabilityCache:
     """Cluster-coherent view of which accounts are unavailable for routing.
 
@@ -105,7 +156,8 @@ class RoutingAvailabilityCache:
     is absent from the snapshot (deleted), or a local mark
     overlay entry exists (covering the same-replica window between a mark and the
     snapshot rebuild). RATE_LIMITED and QUOTA_EXCEEDED deliberately do NOT map to
-    unavailable, preserving cooldown-state bridge-session reuse.
+    unavailable, preserving cooldown-state bridge-session reuse. The separate
+    short-window view uses committed usage rows and never changes these statuses.
 
     When the snapshot is unseeded (unit tests, poller not running) the cache degrades
     to the historical process-local set semantics.
@@ -115,6 +167,7 @@ class RoutingAvailabilityCache:
         self._session_factory = session_factory
         self._snapshot: dict[str, AccountStatus] | None = None
         self._local_marks: set[str] = set()
+        self._primary_exhaustion: dict[str, PrimaryWindowExhaustion] = {}
 
     @property
     def seeded(self) -> bool:
@@ -174,10 +227,37 @@ class RoutingAvailabilityCache:
             or status in _ROUTING_UNAVAILABLE_STATUSES
         }
 
+    def has_long_primary_exhaustion(self, account_id: str, *, now: float) -> bool:
+        observation = self._primary_exhaustion.get(account_id)
+        return observation is not None and observation.is_long(now)
+
+    async def refresh_short_window_quota_from_db(self) -> None:
+        """Refresh on the existing usage invalidation bus, not on bridge traffic."""
+        factory = self._session_factory or SessionLocal
+        session = factory()
+        try:
+            usage = UsageRepository(session)
+            now = clock_for(self).time()
+            primary = {
+                account_id: entry
+                for account_id, entry in (await usage.latest_by_account()).items()
+                if (observation := primary_window_exhaustion(entry, None)) is not None and observation.is_long(now)
+            }
+            secondary = await usage.latest_by_account(window="secondary", account_ids=primary.keys())
+            observations = {
+                account_id: observation
+                for account_id, entry in primary.items()
+                if (observation := primary_window_exhaustion(entry, secondary.get(account_id))) is not None
+            }
+        finally:
+            await close_session(session)
+        self._primary_exhaustion = observations
+
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
         self._snapshot = None
         self._local_marks.clear()
+        self._primary_exhaustion.clear()
 
 
 _account_selection_cache = AccountSelectionCache()

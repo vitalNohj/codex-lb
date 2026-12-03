@@ -2601,6 +2601,10 @@ class _HTTPBridgeStreamingMixin:
                     request_deadline=request_deadline,
                     session_header_fallback_key=session_header_fallback_key,
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
+                    short_window_reroute_safe=lambda: (
+                        dashboard_settings.routing_strategy != "single_account"
+                        and _http_bridge_payload_is_account_neutral_fresh_replay(effective_payload)
+                    ),
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
                 )

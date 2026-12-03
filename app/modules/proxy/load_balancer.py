@@ -648,6 +648,7 @@ class LoadBalancer:
         concurrency_caps: AccountConcurrencyCaps | None = None,
         redact_sensitive_details: bool = False,
         allow_usage_exhaustion_error: bool = True,
+        avoid_long_primary_exhaustion: bool = False,
         api_key_id: str | None = None,
         api_key_stream_fair_share_threshold_pct: int = 0,
         routing_tunables: RoutingTunables | None = None,
@@ -944,6 +945,7 @@ class LoadBalancer:
                     reload_inputs=load_selection_inputs,
                     record_account_cap_rejection=_record_account_cap_rejection,
                     allow_usage_exhaustion_error=allow_usage_exhaustion_error and not excluded_ids,
+                    avoid_long_primary_exhaustion=avoid_long_primary_exhaustion,
                 ),
             )
             selection_inputs = unbound_outcome.selection_inputs
@@ -1046,8 +1048,6 @@ class LoadBalancer:
                 model,
                 error_message,
             )
-
-        if selected_snapshot is None:
             owner_restricted_selection = owner_restricted_selection or selection_error_code == "hard_affinity_saturated"
             opportunistic_policy_blocked = (
                 traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC

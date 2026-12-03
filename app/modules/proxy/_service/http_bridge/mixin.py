@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import logging
 from collections import deque
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import replace
 from typing import Any, Literal, TypeVar, overload
 from uuid import uuid4
@@ -69,6 +69,7 @@ from app.modules.proxy._service.http_bridge.activity import _HTTPBridgeActivityM
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
     _HTTP_BRIDGE_INFLIGHT_STARTED_AT_ATTR,
+    _SHORT_WINDOW_QUOTA_FORK,
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
     _durable_bridge_lookup_active_owner,
@@ -111,6 +112,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_session_retiring_with_visible_requests,
     _http_bridge_session_reusable_for_lookup,
     _http_bridge_session_reusable_for_request,
+    _http_bridge_short_window_quota_fork_key,
     _http_bridge_should_wait_for_registration,
     _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
@@ -366,6 +368,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        short_window_reroute_safe: Callable[[], bool] | None = None,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -399,6 +402,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        short_window_reroute_safe: Callable[[], bool] | None = None,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -431,6 +435,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        short_window_reroute_safe: Callable[[], bool] | None = None,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -508,6 +513,20 @@ class _HTTPBridgeMixin(
                 ("requested continuity owner", preferred_account_id),
                 ("local account-neutral recovery", session.account.id),
             )
+
+        def fork_exhausted_soft_session(session: _HTTPBridgeSession) -> bool:
+            nonlocal key, durable_lookup, affinity, model_transition_parent_key
+            if incoming_turn_state or incoming_session_key or initial_session_key:
+                return False
+            if previous_response_id is not None or preferred_account_id is not None:
+                return False
+            fork_key = _http_bridge_short_window_quota_fork_key(
+                self, key, session, short_window_reroute_safe, request_model, request_service_tier
+            )
+            if fork_key is None:
+                return False
+            model_transition_parent_key, key, durable_lookup, affinity = key, fork_key, None, _AffinityPolicy()
+            return True
 
         while True:
             account_neutral_recovery = is_http_bridge_account_neutral_replay(
@@ -753,6 +772,8 @@ class _HTTPBridgeMixin(
                     assert existing is not None
                     current_instance = settings.http_responses_session_bridge_instance_id
                     if _durable_bridge_lookup_allows_local_reuse(durable_lookup, current_instance=current_instance):
+                        if not retained_handoff and fork_exhausted_soft_session(existing):
+                            continue
                         existing.api_key = api_key
                         existing.request_model = request_model
                         existing.request_service_tier = request_service_tier
@@ -1461,6 +1482,8 @@ class _HTTPBridgeMixin(
                 ):
                     current_instance = settings.http_responses_session_bridge_instance_id
                     if _durable_bridge_lookup_allows_local_reuse(durable_lookup, current_instance=current_instance):
+                        if fork_exhausted_soft_session(session):
+                            continue
                         session.api_key = api_key
                         session.request_model = request_model
                         session.request_service_tier = request_service_tier
@@ -1699,6 +1722,8 @@ class _HTTPBridgeMixin(
                 "estimated_lease_tokens": _estimated_lease_tokens_from_request_usage_budget(request_usage_budget),
                 "fallback_on_preferred_account_unavailable": fallback_on_preferred_account_unavailable,
             }
+            if key.affinity_kind == _SHORT_WINDOW_QUOTA_FORK:
+                select_kwargs["avoid_long_primary_exhaustion"] = True
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
             account = selection.account
