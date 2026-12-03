@@ -1,9 +1,42 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
 
 from app.core import usage as usage_core
 from app.db.models import AccountStatus
+
+
+@dataclass(frozen=True, slots=True)
+class PoolQuotaExhaustion[Window]:
+    first_recovery: tuple[int, Window] | None
+
+
+def pool_quota_exhaustion[Window](
+    blocking_windows_by_account: Iterable[Sequence[Window]],
+    *,
+    reset_at: Callable[[Window], int | None],
+) -> PoolQuotaExhaustion[Window] | None:
+    """Summarize quota evidence for an already scoped set of eligible accounts.
+
+    Each sequence contains only that account's known blocking windows. An
+    empty sequence means quota does not prove that account is blocked. A
+    blocked account with any unknown deadline cannot predict a return time.
+    """
+    first_recovery: tuple[int, Window] | None = None
+    has_accounts = False
+    for windows in blocking_windows_by_account:
+        has_accounts = True
+        if not windows:
+            return None
+        timed = [(deadline, window) for window in windows if (deadline := reset_at(window)) is not None]
+        if len(timed) != len(windows):
+            continue
+        last_block = max(timed, key=lambda entry: entry[0])
+        if first_recovery is None or last_block[0] < first_recovery[0]:
+            first_recovery = last_block
+    return PoolQuotaExhaustion(first_recovery) if has_accounts else None
 
 
 def apply_usage_quota(

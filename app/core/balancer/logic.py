@@ -11,6 +11,7 @@ from typing import Collection, Iterable, Literal
 
 from app.core.balancer.types import FailureClass, UpstreamError
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
+from app.core.usage.quota import pool_quota_exhaustion
 from app.core.utils.retry import backoff_seconds, parse_retry_after
 from app.db.models import AccountStatus
 
@@ -152,6 +153,9 @@ class AccountState:
     # neutral. The balancer derives it from the account's recent upstream
     # error rate. Deterministic strategies ignore it.
     selection_weight_multiplier: float = 1.0
+    # Window evidence is separate from selection pressure. An empty tuple
+    # means no proven block; None means the caller did not project evidence.
+    quota_blocking_resets: tuple[int | None, ...] | None = None
 
 
 @dataclass
@@ -189,49 +193,34 @@ def pool_usage_exhaustion(
             else state.secondary_used_percent
         )
 
-    def _usage_exhausted(state: AccountState) -> bool:
+    def _blocking_window_resets(state: AccountState) -> tuple[int | None, ...]:
         if state.status not in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED):
-            return False
-        usage_values = (_primary_usage_evidence(state), _secondary_usage_evidence(state))
-        return any(value is not None and float(value) >= 100.0 for value in usage_values)
-
-    def _usage_exhausted_reset_at(state: AccountState) -> float | None:
-        if state.status not in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED):
-            return None
-        candidates: list[float] = []
-        primary_evidence = _primary_usage_evidence(state)
-        secondary_evidence = _secondary_usage_evidence(state)
-        if primary_evidence is not None and float(primary_evidence) >= 100.0 and state.primary_reset_at is not None:
-            candidates.append(float(state.primary_reset_at))
-        if (
-            secondary_evidence is not None
-            and float(secondary_evidence) >= 100.0
-            and state.secondary_reset_at is not None
-        ):
-            candidates.append(float(state.secondary_reset_at))
-        if not candidates:
-            return None
-        return max(candidates)
-
-    eligible = [
-        state
-        for state in states
-        if not state.ignore_standard_quota
-        and state.account_id not in ignored_account_ids
-        and state.status
-        not in (
-            AccountStatus.PAUSED,
-            AccountStatus.DEACTIVATED,
+            return ()
+        if state.quota_blocking_resets is not None:
+            return state.quota_blocking_resets
+        return tuple(
+            deadline
+            for used, deadline in (
+                (_primary_usage_evidence(state), state.primary_reset_at),
+                (_secondary_usage_evidence(state), state.secondary_reset_at),
+            )
+            if used is not None and used >= 100.0
         )
-    ]
-    if not eligible or any(not _usage_exhausted(state) for state in eligible):
+
+    exhaustion = pool_quota_exhaustion(
+        (
+            _blocking_window_resets(state)
+            for state in states
+            if not state.ignore_standard_quota
+            and state.account_id not in ignored_account_ids
+            and state.status not in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED)
+        ),
+        reset_at=lambda deadline: deadline,
+    )
+    if exhaustion is None:
         return None
 
-    # Only usage-proven exhausted accounts reach this branch; surface the
-    # earliest reset for an actually exhausted window so the structured 429
-    # does not retry a secondary-window exhaustion at the primary reset time.
-    reset_candidates = [reset_at for state in eligible if (reset_at := _usage_exhausted_reset_at(state)) is not None]
-    resets_at = int(min(reset_candidates)) if reset_candidates else None
+    resets_at = exhaustion.first_recovery[0] if exhaustion.first_recovery is not None else None
     message = "Usage limit reached"
     if resets_at is not None:
         message = _format_retry_hint(max(0.0, resets_at - current))

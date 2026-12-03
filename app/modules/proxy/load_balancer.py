@@ -2339,35 +2339,6 @@ def _state_from_account(
         recorded_after=effective_blocked_at if account.status == AccountStatus.QUOTA_EXCEEDED else None,
     )
 
-    # If the usage window has reset (reset_at is in the past), the last
-    # recorded sample describes an expired window at ANY used percentage:
-    # upstream may have stopped reporting the window entirely (e.g. the
-    # temporary 5h-limit removal), in which case the row is never rewritten
-    # and a frozen sub-100% sample would otherwise hold drain tiers and
-    # budget pressure forever. Zero the derived locals — not the stored
-    # rows — so the account is not incorrectly blocked or deprioritised
-    # while waiting for the next usage refresh. Expired samples map to 0.0
-    # rather than None because usage-derived status recovery only evaluates
-    # non-None percentages.
-    if primary_used is not None and primary_reset is not None and primary_reset <= int(now):
-        primary_used = 0.0
-        primary_reset = None
-    # A strictly newer long-window row proves a later fetch no longer
-    # reported the short window: drop the stale duration — whether or not
-    # the stale row's reset has elapsed — so phase planning stops treating
-    # the account as having a short phase window.
-    if (
-        primary_window_minutes is not None
-        and primary_entry is not None
-        and effective_secondary_entry is not None
-        and effective_secondary_entry is not primary_entry
-        and (effective_secondary_entry.recorded_at - primary_entry.recorded_at).total_seconds()
-        > _SIBLING_FETCH_MARGIN_SECONDS
-    ):
-        primary_window_minutes = None
-    if secondary_used is not None and secondary_reset is not None and secondary_reset <= int(now):
-        secondary_used = 0.0
-        secondary_reset = None
     ignore_zero_capacity_primary_runtime_reset = False
     status_seed = account.status
     long_window_quota_available = _usage_entry_is_recent_available(effective_secondary_entry, now=now)
@@ -2614,6 +2585,16 @@ def _state_from_account(
     effective_used_percent = None if used_percent is None else min(100.0, used_percent + pressure_pct)
     effective_secondary_used_percent = None if secondary_used is None else min(100.0, secondary_used + pressure_pct)
     usage_exhaustion_evidence_status = status in (AccountStatus.QUOTA_EXCEEDED, AccountStatus.RATE_LIMITED)
+    quota_blocking_resets: tuple[int | None, ...] = ()
+    if usage_exhaustion_evidence_status:
+        if primary_used is not None and primary_used >= 100.0:
+            quota_blocking_resets += (primary_reset,)
+        if quota_secondary_used is not None and quota_secondary_used >= 100.0:
+            quota_blocking_resets += (secondary_reset,)
+        elif quota_blocking_resets and secondary_used is not None and secondary_used >= 100.0:
+            # The historical secondary row cannot prove exhaustion or when
+            # this already blocked account will clear all of its windows.
+            quota_blocking_resets += (None,)
 
     return AccountState(
         account_id=account.id,
@@ -2635,6 +2616,7 @@ def _state_from_account(
         health_tier=new_tier,
         priority_used_percent=used_percent if usage_exhaustion_evidence_status else None,
         priority_secondary_used_percent=secondary_used if usage_exhaustion_evidence_status else None,
+        quota_blocking_resets=quota_blocking_resets,
         access_token_expires_at=access_token_expires_at,
         inflight_response_creates=runtime.inflight_response_creates,
         inflight_streams=runtime.inflight_streams,
@@ -2680,6 +2662,7 @@ def _normalize_usage_inputs(
 
     # Expired rows describe prior windows. Zero derived values without
     # rewriting history so stale samples cannot hold drain tiers forever.
+    # Keep a numeric value for usage-derived status recovery.
     if primary_used is not None and primary_reset is not None and primary_reset <= now_epoch:
         primary_used = 0.0
         primary_reset = None
