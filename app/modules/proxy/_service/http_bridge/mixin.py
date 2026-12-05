@@ -114,6 +114,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_wait_for_registration,
     _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
+    _HTTPBridgeInactiveOwnerCatalogError,
     _log_http_bridge_event,
     _log_http_bridge_startup_wait_timeout,
     _mark_http_bridge_reader_handoff_reconnect_failed,
@@ -1717,14 +1718,18 @@ class _HTTPBridgeMixin(
                     require_preferred_account
                     and preferred_account_id is not None
                     and preferred_account_is_continuity_owner
-                    and selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated")
                 ):
-                    raise _http_bridge_owner_capacity_limited_error(
-                        selection
-                    ) or _http_bridge_previous_response_owner_unavailable_error(
-                        hold_expired=bool(selection.owner_hold_expired),
-                        pool_empty=selection.continuity_owner_pool_empty,
-                    )
+                    if selection.inactive_owner_catalog:
+                        raise _HTTPBridgeInactiveOwnerCatalogError(
+                            selection_failure_error(selection), pool_empty=selection.continuity_owner_pool_empty
+                        )
+                    if selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated"):
+                        raise _http_bridge_owner_capacity_limited_error(
+                            selection
+                        ) or _http_bridge_previous_response_owner_unavailable_error(
+                            hold_expired=bool(selection.owner_hold_expired),
+                            pool_empty=selection.continuity_owner_pool_empty,
+                        )
                 raise selection_failure_error(selection)
             if require_preferred_account and preferred_account_id is not None and account.id != preferred_account_id:
                 await self._load_balancer.release_account_lease(selected_account_lease)

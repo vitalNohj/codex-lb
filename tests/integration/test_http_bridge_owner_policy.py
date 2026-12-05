@@ -19,8 +19,10 @@ from app.modules.proxy import service as proxy_module
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import SelectionInputs
 from tests.integration.test_http_responses_bridge import (
+    _AcceptedOutputFreeCapacityErrorUpstreamWebSocket,
     _AcceptedOutputItemCapacityErrorUpstreamWebSocket,
     _ClosingBridgeUpstreamWebSocket,
+    _FailingSendThenCloseUpstreamWebSocket,
     _FakeBridgeUpstreamWebSocket,
     _get_account,
     _import_account,
@@ -49,22 +51,43 @@ class Scenario:
     cache: AccountSelectionCache
     previous_response: dict[str, JsonValue]
 
-    async def publish_catalog(self, *, exclude: Literal["model", "tier"] | None = None) -> None:
+    async def publish_catalog(self, *, exclude: Literal["model", "tier", "inactive"] | None = None) -> None:
         await _publish_catalog(self.owner, self.peer, exclude=exclude)
         self.cache.invalidate(propagate=False)
 
+    async def set_owner_status(self, status: AccountStatus) -> None:
+        async with SessionLocal() as session:
+            await session.execute(update(Account).where(Account.id == self.owner).values(status=status))
+            await session.commit()
+        self.cache.invalidate(propagate=False)
 
-async def _publish_catalog(owner: str, peer: str, *, exclude: Literal["model", "tier"] | None = None) -> None:
+    def full_resend(self) -> list[JsonValue]:
+        output = self.previous_response["output"]
+        assert isinstance(output, list)
+        return [*_HISTORY, output[0], _NEW_TURN]
+
+
+async def _publish_catalog(
+    owner: str, peer: str, *, exclude: Literal["model", "tier", "inactive"] | None = None
+) -> None:
     model = _make_upstream_model(_MODEL, raw={"service_tiers": [{"id": "priority", "name": "Priority"}]})
     owner_models = [model]
     if exclude == "model":
         owner_models = [_make_upstream_model("gpt-5.2")]
     elif exclude == "tier":
         owner_models = [replace(model, raw={})]
+    # Both accounts serve the same key-scoped native pool. Use different
+    # subscription plans so dropping the only inactive-plan advertiser changes
+    # the plan fallback as well as the per-account catalog.
+    per_plan = {"pro": [model]}
+    per_account = {peer: ("pro", [model])}
+    if exclude != "inactive":
+        per_plan["plus"] = owner_models
+        per_account[owner] = ("plus", owner_models)
     await get_model_registry().update(
-        {"plus": [model]},
-        per_account_results={owner: ("plus", owner_models), peer: ("plus", [model])},
-        active_account_plans={owner: "plus", peer: "plus"},
+        per_plan,
+        per_account_results=per_account,
+        active_account_plans={account: plan for account, (plan, _) in per_account.items()},
     )
 
 
@@ -74,7 +97,7 @@ async def scenario(async_client: AsyncClient, app_instance, monkeypatch: pytest.
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
     owner = await _import_account(async_client, "synthetic-a", "a@example.invalid")
-    peer = await _import_account(async_client, "synthetic-b", "b@example.invalid")
+    peer = await _import_account(async_client, "synthetic-b", "b@example.invalid", plan_type="pro")
     owner_header = (await _get_account(owner)).chatgpt_account_id
     peer_header = (await _get_account(peer)).chatgpt_account_id
     key_id, headers = await _scoped_key(async_client, owner, name="owner-policy-test")
@@ -235,12 +258,7 @@ async def test_smart_session_verified_full_resend_respects_policy(
     body = {**_REQUEST, "input": full_resend}
     headers = scenario.headers
     if case == "owner-lost":
-        async with SessionLocal() as session:
-            await session.execute(
-                update(Account).where(Account.id == scenario.owner).values(status=AccountStatus.PAUSED)
-            )
-            await session.commit()
-        scenario.cache.invalidate(propagate=False)
+        await scenario.set_owner_status(AccountStatus.PAUSED)
     elif case == "catalog-exclusion":
         await scenario.publish_catalog(exclude="model")
     else:
@@ -266,6 +284,154 @@ async def test_smart_session_verified_full_resend_respects_policy(
         sent = json.loads(scenario.opened[-1][1].sent_text[0])
         assert "previous_response_id" not in sent
         assert sent["input"] == [*_HISTORY, prior_assistant, _NEW_TURN]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "case"),
+    [
+        (AccountStatus.PAUSED, "move"),
+        (AccountStatus.DEACTIVATED, "move"),
+        (AccountStatus.REAUTH_REQUIRED, "move"),
+        (AccountStatus.ACTIVE, "stay"),
+        (AccountStatus.PAUSED, "empty-scope"),
+        (AccountStatus.PAUSED, "anchored"),
+        (AccountStatus.PAUSED, "delta"),
+        (AccountStatus.PAUSED, "pending-tools"),
+        (AccountStatus.PAUSED, "revoked-owner"),
+        (AccountStatus.PAUSED, "pin"),
+        (AccountStatus.PAUSED, "recorded-model-denial"),
+        (AccountStatus.PAUSED, "recorded-tier-denial"),
+    ],
+)
+async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
+    async_client: AsyncClient,
+    scenario: Scenario,
+    caplog: pytest.LogCaptureFixture,
+    status: AccountStatus,
+    case: str,
+) -> None:
+    caplog.set_level(logging.INFO)
+    if status != AccountStatus.ACTIVE:
+        await scenario.set_owner_status(status)
+        # Mirror a successful model refresh: it only includes active accounts.
+        # Explicit denials are controls with an account catalog still present.
+        if case == "recorded-model-denial":
+            await scenario.publish_catalog(exclude="model")
+        elif case == "recorded-tier-denial":
+            await scenario.publish_catalog(exclude="tier")
+        else:
+            await scenario.publish_catalog(exclude="inactive")
+            snapshot = get_model_registry().get_snapshot()
+            assert snapshot is not None and scenario.owner not in snapshot.account_plans
+
+    if case in {"empty-scope", "revoked-owner"}:
+        assigned = scenario.owner if case == "empty-scope" else scenario.peer
+        updated = await async_client.patch(f"/api/api-keys/{scenario.key_id}", json={"assignedAccountIds": [assigned]})
+        assert updated.status_code == 200, updated.text
+    elif case == "pin":
+        scenario.dashboard.routing_strategy = "single_account"
+        scenario.dashboard.single_account_id = scenario.peer
+
+    old_id = scenario.previous_response["id"]
+    history = scenario.full_resend()
+    body = {**_REQUEST, "input": [_NEW_TURN] if case == "delta" else history}
+    if case == "anchored":
+        body["previous_response_id"] = old_id
+    elif case == "pending-tools":
+        async with SessionLocal() as session:
+            await session.execute(
+                update(HttpBridgeSessionRecord)
+                .where(HttpBridgeSessionRecord.account_id == scenario.owner)
+                .values(
+                    latest_pending_tool_calls_json=json.dumps(
+                        {"response_id": old_id, "calls": {"synthetic-call": "function_call"}}
+                    )
+                )
+            )
+            await session.commit()
+
+    response = await async_client.post("/v1/responses", headers=scenario.headers, json=body)
+    admission = "smart_previous_response" if case == "anchored" else "smart_session"
+    assert f"stage=admission reason={admission}" in caplog.text
+    if case not in {"anchored", "delta"}:
+        assert "outcome=client_unanchored_full_resend" in caplog.text
+    assert "request_stage=follow_up" in caplog.text
+    if case in {"move", "empty-scope", "anchored", "delta", "pending-tools"}:
+        request_id = response.headers["x-request-id"]
+        assert f"continuity_owner_unavailable request_id={request_id!r} reason=inactive_owner_catalog" in caplog.text
+        assert "reason=model_catalog" not in caplog.text
+    assert ("event=inactive_owner_catalog_rebound" in caplog.text) == (case == "move")
+    if case in {"move", "stay"}:
+        assert response.status_code == 200, response.text
+        target = scenario.peer if case == "move" else scenario.owner
+        assert [account for account, _ in scenario.opened] == [scenario.owner, target]
+        assert len(scenario.opened[-1][1].sent_text) == 1
+        sent = json.loads(scenario.opened[-1][1].sent_text[0])
+        assert "previous_response_id" not in sent
+        assert sent["input"] == history
+        assert sent["model"] == _MODEL and sent["service_tier"] == _REQUEST["service_tier"]
+        if case == "move":
+            next_response = await async_client.post(
+                "/v1/responses",
+                headers={"Authorization": scenario.headers["Authorization"]},
+                json={**_REQUEST, "input": "Third turn", "previous_response_id": response.json()["id"]},
+            )
+            assert next_response.status_code == 200, next_response.text
+            assert next_response.json()["id"] == "resp_peer_next_2"
+            assert [account for account, _ in scenario.opened] == [scenario.owner, scenario.peer]
+    elif case in {"empty-scope", "anchored", "delta", "pending-tools"}:
+        assert response.status_code == 502, response.text
+        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert [account for account, _ in scenario.opened] == [scenario.owner]
+    else:
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["code"] == "continuity_owner_policy_conflict"
+        assert [account for account, _ in scenario.opened] == [scenario.owner]
+    async with SessionLocal() as session:
+        original = await session.scalar(
+            select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.latest_response_id == old_id)
+        )
+        # A healthy owner may advance the original lane, but a refusal or fork
+        # must leave its previous response owned by A.
+        if case != "stay":
+            assert original is not None and original.account_id == scenario.owner
+            assert original.continuity_abandonment_scope is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["accepted", "ambiguous"])
+async def test_smart_session_inactive_owner_fork_does_not_resubmit(
+    async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    await scenario.set_owner_status(AccountStatus.PAUSED)
+    await scenario.publish_catalog(exclude="inactive")
+    upstream = (
+        _AcceptedOutputFreeCapacityErrorUpstreamWebSocket()
+        if failure == "accepted"
+        else _FailingSendThenCloseUpstreamWebSocket("resp_peer_ambiguous")
+    )
+    peer_header = (await _get_account(scenario.peer)).chatgpt_account_id
+    attempts: list[str] = []
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        attempts.append(account_id_header)
+        assert attempts == [peer_header], "the peer must receive only one connection attempt"
+        return upstream
+
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    response = await async_client.post(
+        "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend(), "stream": True}
+    )
+    assert attempts == [peer_header]
+    assert len(upstream.sent_text) == 1
+    if failure == "accepted":
+        assert response.status_code == 200, response.text
+        assert '"type":"response.created"' in response.text
+        assert '"code":"server_is_overloaded"' in response.text
+    else:
+        assert response.status_code == 502, response.text
+        assert response.json()["error"]["code"] in {"upstream_unavailable", "stream_incomplete"}
 
 
 @pytest.mark.asyncio

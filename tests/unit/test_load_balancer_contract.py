@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 import app.modules.proxy.load_balancer as load_balancer_module
+from app.core.openai.model_registry import ModelRegistry
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
@@ -20,6 +21,7 @@ from app.modules.proxy.repo_bundle import ProxyRepositories
 from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySessionsRepository
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
+from tests.unit.test_model_registry import _model
 
 pytestmark = pytest.mark.unit
 
@@ -501,6 +503,48 @@ async def test_required_continuity_owner_policy_conflict_does_not_fallback(
 
     assert selection.account is None
     assert selection.error_code == load_balancer_module.CONTINUITY_OWNER_POLICY_CONFLICT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_gate", ["none", "scope", "security", "churn"])
+async def test_inactive_owner_catalog_evidence_requires_stable_in_scope_owner(
+    selection_cache: AccountSelectionCache,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_gate: str,
+) -> None:
+    owner = _account("contract-inactive-owner")
+    owner.status = AccountStatus.PAUSED
+    peer = _account("contract-inactive-owner-peer", security_work_authorized=True)
+    peer.plan_type = "pro"
+    model = _model("contract-owner-catalog")
+    registry = ModelRegistry()
+    await registry.update(
+        {"pro": [model]}, per_account_results={peer.id: ("pro", [model])}, active_account_plans={peer.id: "pro"}
+    )
+    monkeypatch.setattr(load_balancer_module, "get_model_registry", lambda: registry)
+    balancer, _, _, _ = _balancer([owner, peer], selection_cache)
+    if policy_gate == "churn":
+        publish = selection_cache.set
+
+        async def invalidate_then_publish(*args: Any, **kwargs: Any) -> None:
+            selection_cache.invalidate(propagate=False)
+            await publish(*args, **kwargs)
+
+        monkeypatch.setattr(selection_cache, "set", invalidate_then_publish)
+
+    selection = await balancer.select_account(
+        model=model.slug,
+        account_ids={peer.id} if policy_gate == "scope" else None,
+        required_account_id=owner.id,
+        required_account_is_ownership_constraint=True,
+        required_continuity_owner=True,
+        require_security_work_authorized=policy_gate == "security",
+        lease_kind="stream",
+    )
+
+    assert selection.account is None
+    assert selection.lease is None
+    assert selection.inactive_owner_catalog is (policy_gate == "none")
 
 
 @pytest.mark.asyncio

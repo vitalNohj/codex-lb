@@ -3707,7 +3707,8 @@ class _HTTPBridgeRequestSubmitMixin:
                     return False
                 request_state = session.pending_requests[0]
                 if (
-                    request_state.upstream_connection_limit_retried
+                    request_state.forbid_request_replay
+                    or request_state.upstream_connection_limit_retried
                     or request_state.response_event_count != 0
                     or request_state.response_id is not None
                     or request_state.downstream_visible
