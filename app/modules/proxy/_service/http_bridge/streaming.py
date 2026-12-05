@@ -113,6 +113,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_attempt_soft_affinity_reroute,
     _http_bridge_should_rollover_after_context_overflow,
     _http_bridge_turn_state_anchor_for_owner_failure,
+    _HTTPBridgeEmptyOwnerPoolError,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
     _make_http_bridge_session_header_fallback_key,
@@ -2617,6 +2618,10 @@ class _HTTPBridgeStreamingMixin:
                 # carries its own continuity is a safe fresh raw-HTTP replay.
                 if effective_payload.previous_response_id != payload.previous_response_id:
                     setattr(exc, _HTTP_BRIDGE_PREPARED_ANCHOR_ATTR, True)
+                if isinstance(exc, _HTTPBridgeEmptyOwnerPoolError):
+                    # No peer can serve this scope. Leave the durable owner
+                    # intact instead of retiring it only to retry an empty pool.
+                    raise
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
                 if not owner_unavailable_allows_account_neutral_replay(exc):

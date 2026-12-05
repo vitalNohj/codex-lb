@@ -45033,18 +45033,13 @@ async def test_select_account_with_budget_hold_expiry_marks_owner_hold_expired(m
 
 
 @pytest.mark.asyncio
-async def test_select_account_with_budget_permanent_owner_unavailability_skips_hold(monkeypatch):
+@pytest.mark.parametrize("error_code", ["continuity_owner_unavailable", "continuity_owner_policy_conflict"])
+async def test_select_account_with_budget_permanent_owner_unavailability_skips_hold(monkeypatch, error_code):
     settings = _make_hold_settings()
     core_settings = _make_hold_core_settings()
     request_logs = _RequestLogsRecorder()
     service = proxy_service.ProxyService(_repo_factory(request_logs))
-    select_account = AsyncMock(
-        return_value=AccountSelection(
-            account=None,
-            error_message="Required continuity owner account no longer exists",
-            error_code="continuity_owner_unavailable",
-        )
-    )
+    select_account = AsyncMock(return_value=AccountSelection(account=None, error_message=None, error_code=error_code))
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_selection_hold, "get_settings", lambda: core_settings)
@@ -45069,13 +45064,18 @@ async def test_select_account_with_budget_permanent_owner_unavailability_skips_h
     )
 
     assert selection.account is None
+    assert selection.error_code == error_code
     assert selection.owner_hold_expired is False
     assert select_account.await_count == 1
-    assert required_owner_transient_drain_seconds.await_count == 1
+    # The drain observation is scoped to the owner alone. It cannot test a
+    # policy conflict caused by a key assignment or an explicit account pin.
+    expected_drain_checks = 1 if error_code == "continuity_owner_unavailable" else 0
+    assert required_owner_transient_drain_seconds.await_count == expected_drain_checks
 
 
 @pytest.mark.asyncio
-async def test_select_account_with_budget_hold_aborts_when_owner_becomes_permanent(monkeypatch):
+@pytest.mark.parametrize("error_code", ["continuity_owner_unavailable", "continuity_owner_policy_conflict"])
+async def test_select_account_with_budget_hold_aborts_when_owner_becomes_permanent(monkeypatch, error_code):
     settings = _make_hold_settings()
     core_settings = _make_hold_core_settings()
     request_logs = _RequestLogsRecorder()
@@ -45087,21 +45087,18 @@ async def test_select_account_with_budget_hold_aborts_when_owner_becomes_permane
                 error_message="No available accounts",
                 error_code="continuity_owner_unavailable",
             ),
-            AccountSelection(
-                account=None,
-                error_message="Required continuity owner account no longer exists",
-                error_code="continuity_owner_unavailable",
-            ),
+            AccountSelection(account=None, error_message=None, error_code=error_code),
         ]
     )
 
     monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
     monkeypatch.setattr(proxy_selection_hold, "get_settings", lambda: core_settings)
     monkeypatch.setattr(service._load_balancer, "select_account", select_account)
+    required_owner_transient_drain_seconds = AsyncMock(side_effect=[30.0, None])
     monkeypatch.setattr(
         proxy_selection_hold,
         "required_owner_transient_drain_seconds",
-        AsyncMock(side_effect=[30.0, None]),
+        required_owner_transient_drain_seconds,
     )
     monkeypatch.setattr(proxy_selection_hold, "_OWNER_HOLD_POLL_INTERVAL_SECONDS", 0.001)
     monkeypatch.setattr(service, "_remaining_budget_seconds", lambda _deadline: 10.0)
@@ -45118,8 +45115,11 @@ async def test_select_account_with_budget_hold_aborts_when_owner_becomes_permane
     )
 
     assert selection.account is None
+    assert selection.error_code == error_code
     assert selection.owner_hold_expired is False
     assert select_account.await_count == 2
+    expected_drain_checks = 2 if error_code == "continuity_owner_unavailable" else 1
+    assert required_owner_transient_drain_seconds.await_count == expected_drain_checks
 
 
 @pytest.mark.asyncio
