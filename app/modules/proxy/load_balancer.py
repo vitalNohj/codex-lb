@@ -62,6 +62,7 @@ from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.usage.quota import apply_usage_quota
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
+from app.core.utils.request_id import get_request_id
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
 from app.db.snapshot import clone_row
@@ -222,6 +223,7 @@ class AccountSelection:
     lease: AccountLease | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     continuity_owner_no_longer_exists: bool = False
+    continuity_owner_pool_empty: bool = False
     # ``hard_affinity_saturated`` whose resolved owner is one of the caller's
     # own ``exclude_account_ids``: the wait a transient owner outage earns
     # cannot clear this one (``_hard_affinity_owner_excluded_by_caller``).
@@ -299,6 +301,36 @@ def _required_continuity_owner_failure(
     if required_account_id not in {account.id for account in runtime_accounts}:
         return CONTINUITY_OWNER_UNAVAILABLE, "Required continuity owner account no longer exists"
     return CONTINUITY_OWNER_POLICY_CONFLICT, "Required continuity owner is outside the eligible account policy"
+
+
+def _required_owner_policy_exclusion(
+    inputs: _SelectionInputs,
+    *,
+    owner_id: str,
+    scope: set[str] | None,
+    routing_strategy: RoutingStrategy,
+    model: str | None,
+    service_tier: str | None,
+    require_security_work_authorized: bool,
+) -> str:
+    # Log only the predicate, not the identity or catalog values. This is a
+    # diagnostic on an already-rejected selection, never a second policy.
+    if scope is not None and owner_id not in scope:
+        return "single_account" if routing_strategy == "single_account" else "key_account_scope"
+    scoped = [account for account in inputs.runtime_accounts or () if scope is None or account.id in scope]
+    if model and _mapped_model_has_registry_entry(model):
+        model_ids = {account.id for account in _filter_accounts_for_model(scoped, model)}
+        if owner_id not in model_ids:
+            return "model_catalog"
+        if service_tier is not None and not any(
+            account.id == owner_id for account in _filter_accounts_for_model(scoped, model, service_tier=service_tier)
+        ):
+            return "service_tier"
+    if require_security_work_authorized and any(
+        account.id == owner_id and not account.security_work_authorized for account in scoped
+    ):
+        return "security_scope"
+    return "unknown"
 
 
 SelectionInputs = _SelectionInputs
@@ -713,24 +745,11 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
+                selection_inputs = replace(
+                    selection_inputs,
                     accounts=authorized_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
                     continuity_owner_candidates=authorized_owner_candidates,
                     sticky_mutation_authority_account_ids=authorized_mutation_account_ids,
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
                 )
             if excluded_ids and selection_inputs.accounts:
                 filtered_accounts = [account for account in selection_inputs.accounts if account.id not in excluded_ids]
@@ -749,26 +768,11 @@ class LoadBalancer:
                         error_message="No accounts marked as authorized for security work",
                         error_code="no_security_work_authorized_accounts",
                     )
-                selection_inputs = _SelectionInputs(
+                selection_inputs = replace(
+                    selection_inputs,
                     accounts=filtered_accounts,
-                    latest_primary=selection_inputs.latest_primary,
-                    latest_secondary=selection_inputs.latest_secondary,
-                    latest_monthly=selection_inputs.latest_monthly,
                     continuity_owner_candidates=selection_inputs.effective_continuity_owner_candidates,
-                    sticky_mutation_authority_account_ids=(
-                        selection_inputs.effective_sticky_mutation_authority_account_ids
-                    ),
-                    quota_planner_settings=selection_inputs.quota_planner_settings,
-                    runtime_accounts=selection_inputs.runtime_accounts,
-                    error_message=selection_inputs.error_message,
-                    error_code=selection_inputs.error_code,
-                    ignore_standard_quota_account_ids=selection_inputs.ignore_standard_quota_account_ids,
-                    ignore_standard_quota_status=selection_inputs.ignore_standard_quota_status,
-                    persist_standard_quota_status=selection_inputs.persist_standard_quota_status,
-                    routing_policy_override=selection_inputs.routing_policy_override,
-                    quota_admitted_catalog_omission_account_ids=(
-                        selection_inputs.quota_admitted_catalog_omission_account_ids
-                    ),
+                    sticky_mutation_authority_account_ids=selection_inputs.effective_sticky_mutation_authority_account_ids,
                 )
             if required_continuity_owner:
                 assert required_account_id is not None
@@ -789,9 +793,35 @@ class LoadBalancer:
             return selection_inputs
 
         async def load_selection_inputs() -> _SelectionInputs:
-            # Applied after exclusion/security filtering and on every reload,
-            # so retries and filtered pools keep the dashboard soft-drain value.
-            return replace(await load_unresolved_selection_inputs(), soft_drain_enabled=resilience.soft_drain_enabled)
+            generation = self._selection_inputs_cache.generation
+            inputs = await load_unresolved_selection_inputs()
+            # The cache rejects an invalidated write, but the caller still has
+            # that result. Required owners return before ordinary selection's
+            # stale-input retry, so recheck a negative policy decision once.
+            if (
+                inputs.error_code == CONTINUITY_OWNER_POLICY_CONFLICT
+                and generation != self._selection_inputs_cache.generation
+            ):
+                generation = self._selection_inputs_cache.generation
+                refreshed = await load_unresolved_selection_inputs()
+                if generation == self._selection_inputs_cache.generation:
+                    inputs = refreshed
+            if inputs.error_code == CONTINUITY_OWNER_POLICY_CONFLICT and required_account_id is not None:
+                reason = (
+                    "selection_snapshot_changed"
+                    if generation != self._selection_inputs_cache.generation
+                    else _required_owner_policy_exclusion(
+                        inputs,
+                        owner_id=required_account_id,
+                        scope=scoped_account_ids,
+                        routing_strategy=routing_strategy,
+                        model=model,
+                        service_tier=service_tier,
+                        require_security_work_authorized=require_security_work_authorized,
+                    )
+                )
+                logger.warning("continuity_owner_policy_conflict request_id=%r reason=%s", get_request_id(), reason)
+            return replace(inputs, soft_drain_enabled=resilience.soft_drain_enabled)
 
         selection_inputs = await load_selection_inputs()
         caps = concurrency_caps or effective_account_concurrency_caps()
@@ -1083,6 +1113,9 @@ class LoadBalancer:
                 error_code=selection_error_code,
                 resets_at=selection_resets_at,
                 hard_affinity_owner_excluded=hard_affinity_owner_excluded,
+                continuity_owner_pool_empty=(
+                    selection_error_code == CONTINUITY_OWNER_UNAVAILABLE and not selection_inputs.accounts
+                ),
             )
         if not circuit_breaker_open:
             set_normal()
@@ -1297,39 +1330,10 @@ class LoadBalancer:
                 # before PAUSED/DEACTIVATED/etc. can manufacture uniqueness.
                 continuity_owner_candidates = scoped_accounts
             if model and not accounts:
-                if not all_accounts:
-                    selection_inputs = _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly={},
-                        continuity_owner_candidates=[
-                            _clone_account(account) for account in continuity_owner_candidates
-                        ],
-                        sticky_mutation_authority_account_ids=sticky_mutation_authority_account_ids,
-                        quota_planner_settings=quota_planner_settings,
-                        runtime_accounts=[_clone_account(account) for account in all_accounts],
-                    )
-                    await self._selection_inputs_cache.set(
-                        _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
-                    )
-                    return selection_inputs
-                if not pre_model_filter_accounts:
-                    selection_inputs = _SelectionInputs(
-                        accounts=[],
-                        latest_primary={},
-                        latest_secondary={},
-                        latest_monthly={},
-                        continuity_owner_candidates=[],
-                        sticky_mutation_authority_account_ids=sticky_mutation_authority_account_ids,
-                        quota_planner_settings=quota_planner_settings,
-                        runtime_accounts=[_clone_account(account) for account in all_accounts],
-                    )
-                    await self._selection_inputs_cache.set(
-                        _clone_selection_inputs(selection_inputs), key=cache_key, generation=load_generation
-                    )
-                    return selection_inputs
-                if continuity_owner_candidates:
+                # Availability does not erase otherwise valid ownership. In
+                # particular, the owner remains eligible when every account
+                # in scope is paused or deactivated.
+                if not pre_model_filter_accounts or continuity_owner_candidates:
                     selection_inputs = _SelectionInputs(
                         accounts=[],
                         latest_primary={},

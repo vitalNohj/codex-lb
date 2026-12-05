@@ -18,6 +18,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from app.core.config.settings import get_settings
+from app.modules.proxy.load_balancer import CONTINUITY_OWNER_POLICY_CONFLICT
 from app.modules.proxy.owner_drain import required_owner_transient_drain_seconds
 
 if TYPE_CHECKING:
@@ -74,7 +75,7 @@ async def hold_for_transient_required_owner(
     """
     hold_seconds = float(getattr(get_settings(), "proxy_continuity_owner_hold_seconds", 0.0))
     last_failure = failed_selection
-    if hold_seconds <= 0:
+    if hold_seconds <= 0 or last_failure.error_code == CONTINUITY_OWNER_POLICY_CONFLICT:
         return last_failure
 
     async def classify_transient_drain() -> float | None:
@@ -122,6 +123,8 @@ async def hold_for_transient_required_owner(
             return retried
         if retried.lease is not None:
             await load_balancer.release_account_lease(retried.lease)
+        if retried.error_code == CONTINUITY_OWNER_POLICY_CONFLICT:
+            return retried
         drain_seconds = await classify_transient_drain()
         if drain_seconds is None:
             logger.info(
