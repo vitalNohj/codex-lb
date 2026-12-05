@@ -101,6 +101,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_owner_instance,
     _http_bridge_owner_lookup_unavailable_error_envelope,
     _http_bridge_parallel_fork_key,
+    _http_bridge_peer_has_required_catalog,
     _http_bridge_previous_response_alias_key,
     _http_bridge_previous_response_owner_unavailable_error,
     _http_bridge_reconnect_connect_failure,
@@ -133,7 +134,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _refresh_reused_http_bridge_session_with_handoff,
     _register_http_bridge_turn_state_aliases_locked,
     _require_http_bridge_bound_account_not_excluded,
-    _require_http_bridge_cataloged_peer,
     _reserve_http_bridge_unanchored_handoff,
     _settle_failed_http_bridge_creation,
     _turn_keys,
@@ -1714,9 +1714,15 @@ class _HTTPBridgeMixin(
             affinity.reallocate_sticky,
         )
         connect_headers = _websocket_safe_headers_with_turn_state(headers, _sticky_key_from_turn_state_header(headers))
+        selected_account_lease: AccountLease | None = None
 
-        async def open_upstream(account: Account) -> UpstreamWebSocket:
-            _require_http_bridge_cataloged_peer(request_state, account.id)
+        async def open_upstream(account: Account) -> UpstreamWebSocket | None:
+            nonlocal selected_account_lease
+            if not _http_bridge_peer_has_required_catalog(request_state, account.id):
+                await self._load_balancer.release_account_lease(selected_account_lease)
+                selected_account_lease = None
+                excluded_account_ids.add(account.id)
+                return None
             return await _call_with_supported_optional_kwargs(
                 self._open_upstream_websocket_with_budget,
                 account,
@@ -1725,7 +1731,6 @@ class _HTTPBridgeMixin(
                 timeout_seconds=self._remaining_budget_seconds(deadline),
             )
 
-        selected_account_lease: AccountLease | None = None
         while True:
             select_kwargs = {
                 "request_id": request_state.request_log_id or request_state.request_id,
@@ -1814,7 +1819,8 @@ class _HTTPBridgeMixin(
                     account,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                 )
-                upstream = await open_upstream(account)
+                if (upstream := await open_upstream(account)) is None:
+                    continue
                 break
             except ProxyResponseError as exc:
                 if await proxy_connect_failover.handle(
@@ -1838,7 +1844,8 @@ class _HTTPBridgeMixin(
                         force=True,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
-                    upstream = await open_upstream(account)
+                    if (upstream := await open_upstream(account)) is None:
+                        continue
                     break
                 except ProxyResponseError as retry_exc:
                     if await proxy_connect_failover.handle(

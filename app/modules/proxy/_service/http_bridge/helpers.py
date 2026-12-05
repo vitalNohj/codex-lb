@@ -3484,10 +3484,14 @@ _HTTP_BRIDGE_OWNER_CAPACITY_LIMITED_MESSAGE: Final = (
 )
 
 
-def _require_http_bridge_cataloged_peer(request_state: _WebSocketRequestState, account_id: str) -> None:
-    if request_state.require_cataloged_peer and account_id not in published_route_account_ids(
+def _http_bridge_peer_has_required_catalog(request_state: _WebSocketRequestState, account_id: str) -> bool:
+    return not request_state.require_cataloged_peer or account_id in published_route_account_ids(
         get_model_registry(), model=request_state.model, service_tier=request_state.requested_service_tier
-    ):
+    )
+
+
+def _require_http_bridge_cataloged_peer(request_state: _WebSocketRequestState, account_id: str) -> None:
+    if not _http_bridge_peer_has_required_catalog(request_state, account_id):
         error = _http_bridge_previous_response_owner_unavailable_error()
         error.local_pre_dispatch_refusal = True
         raise error

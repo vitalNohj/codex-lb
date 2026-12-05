@@ -463,29 +463,42 @@ async def test_smart_session_inactive_owner_fork_requires_peer_tier_catalog(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("withdraw_at", ["connect", "forced-refresh"])
+@pytest.mark.parametrize("withdraw_at", ["connect", "forced-refresh", "initial-refresh"])
 async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission(
     async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch, withdraw_at: str
 ) -> None:
+    replacement = None
+    if withdraw_at == "initial-refresh":
+        replacement = await _import_account(async_client, "synthetic-c", "c@example.invalid", plan_type="pro")
+        updated = await async_client.patch(
+            f"/api/api-keys/{scenario.key_id}",
+            json={"assignedAccountIds": [scenario.owner, scenario.peer, replacement]},
+        )
+        assert updated.status_code == 200, updated.text
     await scenario.set_owner_status(AccountStatus.PAUSED)
     await scenario.publish_catalog(exclude="inactive")
     peer_header = (await _get_account(scenario.peer)).chatgpt_account_id
-    upstream = _FakeBridgeUpstreamWebSocket("resp_ineligible_peer")
+    upstream = _FakeBridgeUpstreamWebSocket("resp_catalog_test")
     attempts: list[str] = []
 
     async def withdraw_tier() -> None:
         model = _make_upstream_model(_MODEL)
+        per_account = {scenario.peer: ("pro", [model])}
+        if replacement is not None:
+            model = _make_upstream_model(_MODEL, raw={"service_tiers": [{"id": "priority", "name": "Priority"}]})
+            per_account[replacement] = ("pro", [model])
         await get_model_registry().update(
             {"pro": [model]},
-            per_account_results={scenario.peer: ("pro", [model])},
-            active_account_plans={scenario.peer: "pro"},
+            per_account_results=per_account,
+            active_account_plans={account_id: plan for account_id, (plan, _) in per_account.items()},
         )
         scenario.cache.invalidate(propagate=False)
-        assert get_model_registry().account_ids_for_model_service_tier(_MODEL, "priority") == set()
+        assert get_model_registry().account_ids_for_model_service_tier(_MODEL, "priority") == (
+            {replacement} if replacement is not None else set()
+        )
 
     async def ensure_fresh(self, target, *, force=False, **kwargs):
-        if force:
-            assert withdraw_at == "forced-refresh"
+        if force or (withdraw_at == "initial-refresh" and target.id == scenario.peer):
             await withdraw_tier()
         return target
 
@@ -493,7 +506,7 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
         attempts.append(account_id_header)
         if withdraw_at == "connect":
             await withdraw_tier()
-        elif len(attempts) == 1:
+        elif withdraw_at == "forced-refresh" and len(attempts) == 1:
             raise ProxyResponseError(401, openai_error("invalid_api_key", "Synthetic upstream credential expiry"))
         return upstream
 
@@ -502,10 +515,15 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
     response = await async_client.post(
         "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend()}
     )
-    assert attempts == [peer_header]
-    assert not upstream.sent_text
-    assert response.status_code == 502, response.text
-    assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+    if replacement is not None:
+        assert attempts == [(await _get_account(replacement)).chatgpt_account_id]
+        assert len(upstream.sent_text) == 1
+        assert response.status_code == 200, response.text
+    else:
+        assert attempts == [peer_header]
+        assert not upstream.sent_text
+        assert response.status_code == 502, response.text
+        assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
 
 
 @pytest.mark.asyncio
