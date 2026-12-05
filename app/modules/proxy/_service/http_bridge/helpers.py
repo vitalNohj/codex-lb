@@ -176,8 +176,9 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy._service.warmup import (
     _WarmupUsageSnapshot as _WarmupUsageSnapshot,
 )
-from app.modules.proxy.account_cache import is_account_routing_unavailable
+from app.modules.proxy.account_cache import get_routing_availability_cache, is_account_routing_unavailable
 from app.modules.proxy.account_eligibility import reauth_access_token_is_expired
+from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _codex_backend_identity,
@@ -195,6 +196,7 @@ from app.modules.proxy.durable_bridge_coordinator import (
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
+    durable_bridge_hash,
 )
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
 from app.modules.proxy.helpers import (
@@ -236,6 +238,7 @@ _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL = "missing_response_created
 # a stale durable row regain generation zero after enough unrelated denials.
 # This is intentionally a correctness bound, not an unconditional memory cap.
 _HTTP_BRIDGE_DENIED_ANCHOR_FENCE_MAX_IDS = 512
+_SHORT_WINDOW_QUOTA_FORK = "internal_short_window_quota"
 
 
 @dataclass
@@ -2211,6 +2214,7 @@ def _http_bridge_session_reusable_for_request(
     key: "_HTTPBridgeSessionKey",
     incoming_turn_state: str | None,
     previous_response_id: str | None,
+    has_soft_quota_fork: bool = False,
 ) -> bool:
     if session.upstream_control.retire_after_drain:
         return False
@@ -2220,7 +2224,8 @@ def _http_bridge_session_reusable_for_request(
         return True
     if previous_response_id is not None:
         return True
-    return not session.codex_session
+    # A quota fork can preserve a promoted lane, but cannot reuse it for this turn.
+    return not session.codex_session or has_soft_quota_fork
 
 
 def _http_bridge_session_matches_preferred_account(
@@ -2249,6 +2254,7 @@ def _http_bridge_session_reusable_for_lookup(
     service_tier_supported: bool,
     allow_closed_admission_handoff: bool,
     session_key_quarantined: bool,
+    has_soft_quota_fork: bool = False,
 ) -> bool:
     if session.quarantined and not session_key_quarantined:
         # The quarantine registry TTL is the source of truth
@@ -2276,6 +2282,7 @@ def _http_bridge_session_reusable_for_lookup(
             key=key,
             incoming_turn_state=incoming_turn_state,
             previous_response_id=previous_response_id,
+            has_soft_quota_fork=has_soft_quota_fork,
         )
         and _http_bridge_session_matches_preferred_account(
             session=session,
@@ -3606,6 +3613,37 @@ def _http_bridge_is_previous_response_owner_unavailable(exc: ProxyResponseError)
     # The capacity-limited owner error is a retryable 503, but it is the same
     # owner outage: every owner-recovery path must still see it.
     return exc.status_code == 503 and error.get("message") == _HTTP_BRIDGE_OWNER_CAPACITY_LIMITED_MESSAGE
+
+
+def _http_bridge_short_window_quota_fork_key(
+    service: _HTTPBridgeServiceProtocol,
+    key: _HTTPBridgeSessionKey,
+    session: _HTTPBridgeSession,
+    request_is_movable: Callable[[], bool] | None,
+    model: str | None,
+    service_tier: str | None,
+) -> _HTTPBridgeSessionKey | None:
+    if (
+        request_is_movable is None
+        or key.affinity_kind not in {"prompt_cache", _SHORT_WINDOW_QUOTA_FORK}
+        or key.strength != "soft"
+        or session.account.status == AccountStatus.REAUTH_REQUIRED
+        or not _http_bridge_models_compatible(session.request_model, model)
+        or not get_routing_availability_cache().has_long_primary_exhaustion(
+            session.account.id, now=clock_for(service).time()
+        )
+        or get_additional_quota_key_for_model_id(model) is not None
+        or not request_is_movable()
+    ):
+        return None
+    # No turn was sent. Keep the old lane and its owner aliases; warm a separate
+    # lane on this replica without following the old prompt-cache affinity.
+    instance_id = _service_get_settings().http_responses_session_bridge_instance_id
+    fork_value = durable_bridge_hash(
+        f"{instance_id}\0{key.affinity_kind}\0{key.affinity_key}\0"
+        f"{session.account.id}\0{model or ''}\0{service_tier or ''}"
+    )
+    return _HTTPBridgeSessionKey(_SHORT_WINDOW_QUOTA_FORK, fork_value, key.api_key_id)
 
 
 def _http_bridge_should_attempt_soft_affinity_reroute(

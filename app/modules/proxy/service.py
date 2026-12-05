@@ -589,6 +589,7 @@ from app.modules.proxy._service.support import (
     _RequestLogFailureMetadata,
     _RetryableStreamError,  # noqa: F401
     _selection_api_key_fair_share_threshold_pct,
+    _stream_recovery_reserve_slots,
     _stream_settlement_error_payload,  # noqa: F401
     _StreamSettlement,  # noqa: F401
     _supported_optional_kwargs,  # noqa: F401
@@ -1759,6 +1760,7 @@ class ProxyService(
         fallback_on_preferred_account_unavailable: bool = True,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
         redact_sensitive_details: bool = False,
+        avoid_long_primary_exhaustion: bool = False,
     ) -> AccountSelection:
         remaining_budget = self._remaining_budget_seconds(deadline)
         if remaining_budget <= 0:
@@ -1809,11 +1811,7 @@ class ProxyService(
                 concurrency_caps = effective_account_concurrency_caps(settings)
                 routing_tunables = effective_routing_tunables(settings)  # C2-2 routing/overload
                 stream_reserve_slots = (
-                    (
-                        get_settings().proxy_account_stream_recovery_reserve
-                        if getattr(settings, "proxy_account_stream_recovery_reserve", None) is None
-                        else settings.proxy_account_stream_recovery_reserve
-                    )
+                    _stream_recovery_reserve_slots(settings, get_settings)
                     if lease_kind == "stream" and request_stage != "reattach"
                     else 0
                 )
@@ -2005,6 +2003,7 @@ class ProxyService(
                     account_ids=scoped_account_ids,
                     required_account_id=single_account_routing_id,
                     exclude_account_ids=excluded_account_ids_set,
+                    **({"avoid_long_primary_exhaustion": True} if avoid_long_primary_exhaustion else {}),
                     require_security_work_authorized=require_security_work_authorized,
                     budget_threshold_pct=_sticky_reallocation_primary_budget_threshold_pct(settings),
                     secondary_budget_threshold_pct=_sticky_reallocation_secondary_budget_threshold_pct(settings),
@@ -2115,13 +2114,7 @@ class ProxyService(
             concurrency_caps=effective_account_concurrency_caps(settings),
             routing_tunables=effective_routing_tunables(settings),
             stream_reserve_slots=(
-                (
-                    get_settings().proxy_account_stream_recovery_reserve
-                    if getattr(settings, "proxy_account_stream_recovery_reserve", None) is None
-                    else settings.proxy_account_stream_recovery_reserve
-                )
-                if lease_kind == "stream"
-                else 0
+                _stream_recovery_reserve_slots(settings, get_settings) if lease_kind == "stream" else 0
             ),
         )
 

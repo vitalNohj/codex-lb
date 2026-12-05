@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Generic, Protocol, TypeVar
 
 from app.core.balancer import (
+    USAGE_LIMIT_REACHED,
     AccountState,
     ResetPreferenceWindow,
     RoutingCostsByAccount,
@@ -15,6 +16,7 @@ from app.core.balancer import (
     SelectionResult,
     TrafficClass,
 )
+from app.core.usage.quota import pool_quota_exhaustion
 from app.db.models import Account, AccountStatus
 from app.modules.proxy._load_balancer.overload_backoff import filter_overload_backoff_candidates
 from app.modules.proxy._load_balancer.sticky_selection import (
@@ -37,7 +39,7 @@ from app.modules.proxy._load_balancer.types import (
     ProbeReservation,
     RuntimeState,
 )
-from app.modules.proxy.account_cache import AccountSelectionCache
+from app.modules.proxy.account_cache import AccountSelectionCache, primary_window_exhaustion
 from app.modules.proxy.fair_share import (
     API_KEY_STREAM_FAIR_SHARE_ERROR_CODE,
     fair_share_denial_message,
@@ -84,6 +86,7 @@ class UnboundSelectionRequest(Generic[SelectionInputsT]):
     api_key_stream_fair_share_threshold_pct: int = 0
     # Requested model; scopes the per-model latency cohort weight of fresh draws.
     model: str | None = None
+    avoid_long_primary_exhaustion: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +156,7 @@ async def run_unbound_selection_path(
         attempt += 1
         probe_reservation: ProbeReservation | None = None
         probe_reservation_invalidated = False
+        skipped_refill_at: int | None = None
         async with owner._runtime_lock:
             selection_now = owner._clock.time()
             states, account_map = owner._prepare_sticky_selection_states(
@@ -162,6 +166,33 @@ async def run_unbound_selection_path(
                 routing_tunables=routing_tunables,
                 model=request.model,
             )
+            if request.avoid_long_primary_exhaustion:
+                eligible = [
+                    state for state in states if state.status not in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED)
+                ]
+                exhausted: dict[str, tuple[int | None, ...]] = {}
+                for state in eligible:
+                    if state.ignore_standard_quota or state.status == AccountStatus.REAUTH_REQUIRED:
+                        continue
+                    account_id = state.account_id
+                    secondary = selection_inputs.latest_secondary.get(account_id)
+                    observation = primary_window_exhaustion(selection_inputs.latest_primary.get(account_id), secondary)
+                    if observation is not None and observation.is_long(selection_now):
+                        exhausted[account_id] = observation.blocking_window_resets(secondary, now=selection_now)
+                skipped_quota = pool_quota_exhaustion(exhausted.values(), reset_at=lambda deadline: deadline)
+                if skipped_quota is not None and skipped_quota.first_recovery is not None:
+                    skipped_refill_at = skipped_quota.first_recovery[0]
+                if exhausted and len(exhausted) == len(eligible) and allow_usage_exhaustion_error:
+                    return UnboundSelectionOutcome(
+                        selection_inputs=selection_inputs,
+                        selected_snapshot=None,
+                        selected_lease=None,
+                        error_message="Usage limit reached",
+                        error_code=USAGE_LIMIT_REACHED,
+                        resets_at=skipped_refill_at,
+                    )
+                # These are per-request filters, not persisted cooldown states.
+                states = [state for state in states if state.account_id not in exhausted]
             effective_routing_costs = (
                 routing_costs_by_account_id
                 if routing_costs_by_account_id is not None
@@ -354,6 +385,9 @@ async def run_unbound_selection_path(
                 error_message = result.error_message
                 selection_error_code = result.error_code or selection_error_code
                 selection_resets_at = result.resets_at or selection_resets_at
+                if result.error_code == USAGE_LIMIT_REACHED and skipped_refill_at is not None:
+                    # Once both groups are known to be quota blocked, include the excluded 5h refills.
+                    selection_resets_at = min(skipped_refill_at, result.resets_at or skipped_refill_at)
 
         if probe_reservation_invalidated:
             selected_snapshot = None

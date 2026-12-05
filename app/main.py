@@ -635,6 +635,9 @@ async def lifespan(app: FastAPI):
         lambda: get_account_selection_cache().invalidate(propagate=False),
     )
     cache_poller.on_invalidation(
+        NAMESPACE_ACCOUNT_SELECTION, routing_availability_cache.refresh_short_window_quota_from_db
+    )
+    cache_poller.on_invalidation(
         NAMESPACE_SETTINGS,
         lambda: get_settings_cache().invalidate(propagate=False),
     )
@@ -705,6 +708,10 @@ async def lifespan(app: FastAPI):
         # Unseeded snapshot degrades to local-mark semantics; the next
         # account_routing bump retries the refresh via the poller callback.
         logger.warning("initial routing availability snapshot refresh failed", exc_info=True)
+    try:
+        await routing_availability_cache.refresh_short_window_quota_from_db()
+    except Exception:
+        logger.warning("initial short-window quota snapshot refresh failed", exc_info=True)
 
     # Warm the in-memory registry from the persisted snapshot before any
     # scheduler starts so a restarted replica serves the refreshed catalog
