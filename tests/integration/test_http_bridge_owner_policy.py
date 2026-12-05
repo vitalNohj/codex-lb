@@ -51,8 +51,13 @@ class Scenario:
     cache: AccountSelectionCache
     previous_response: dict[str, JsonValue]
 
-    async def publish_catalog(self, *, exclude: Literal["model", "tier", "inactive"] | None = None) -> None:
-        await _publish_catalog(self.owner, self.peer, exclude=exclude)
+    async def publish_catalog(
+        self,
+        *,
+        exclude: Literal["model", "tier", "inactive"] | None = None,
+        model_only_plus_peer: str | None = None,
+    ) -> None:
+        await _publish_catalog(self.owner, self.peer, exclude=exclude, model_only_plus_peer=model_only_plus_peer)
         self.cache.invalidate(propagate=False)
 
     async def set_owner_status(self, status: AccountStatus) -> None:
@@ -68,7 +73,11 @@ class Scenario:
 
 
 async def _publish_catalog(
-    owner: str, peer: str, *, exclude: Literal["model", "tier", "inactive"] | None = None
+    owner: str,
+    peer: str,
+    *,
+    exclude: Literal["model", "tier", "inactive"] | None = None,
+    model_only_plus_peer: str | None = None,
 ) -> None:
     model = _make_upstream_model(_MODEL, raw={"service_tiers": [{"id": "priority", "name": "Priority"}]})
     owner_models = [model]
@@ -84,6 +93,10 @@ async def _publish_catalog(
     if exclude != "inactive":
         per_plan["plus"] = owner_models
         per_account[owner] = ("plus", owner_models)
+    if model_only_plus_peer is not None:
+        model_without_tier = [replace(model, raw={})]
+        per_plan["plus"] = model_without_tier
+        per_account[model_only_plus_peer] = ("plus", model_without_tier)
     await get_model_registry().update(
         per_plan,
         per_account_results=per_account,
@@ -293,6 +306,7 @@ async def test_smart_session_verified_full_resend_respects_policy(
         (AccountStatus.PAUSED, "move"),
         (AccountStatus.DEACTIVATED, "move"),
         (AccountStatus.REAUTH_REQUIRED, "move"),
+        (AccountStatus.PAUSED, "tier-plan-move"),
         (AccountStatus.ACTIVE, "stay"),
         (AccountStatus.PAUSED, "empty-scope"),
         (AccountStatus.PAUSED, "anchored"),
@@ -312,6 +326,15 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
     case: str,
 ) -> None:
     caplog.set_level(logging.INFO)
+    should_move = case in {"move", "tier-plan-move"}
+    model_only_plus_peer = None
+    if case == "tier-plan-move":
+        model_only_plus_peer = await _import_account(async_client, "synthetic-c", "c@example.invalid")
+        updated = await async_client.patch(
+            f"/api/api-keys/{scenario.key_id}",
+            json={"assignedAccountIds": [scenario.owner, scenario.peer, model_only_plus_peer]},
+        )
+        assert updated.status_code == 200, updated.text
     if status != AccountStatus.ACTIVE:
         await scenario.set_owner_status(status)
         # Mirror a successful model refresh: it only includes active accounts.
@@ -321,9 +344,13 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
         elif case == "recorded-tier-denial":
             await scenario.publish_catalog(exclude="tier")
         else:
-            await scenario.publish_catalog(exclude="inactive")
-            snapshot = get_model_registry().get_snapshot()
+            await scenario.publish_catalog(exclude="inactive", model_only_plus_peer=model_only_plus_peer)
+            registry = get_model_registry()
+            snapshot = registry.get_snapshot()
             assert snapshot is not None and scenario.owner not in snapshot.account_plans
+            if case == "tier-plan-move":
+                assert registry.plan_types_for_model(_MODEL) == {"plus", "pro"}
+                assert registry.plan_types_for_model_service_tier(_MODEL, "priority") == {"pro"}
 
     if case in {"empty-scope", "revoked-owner"}:
         assigned = scenario.owner if case == "empty-scope" else scenario.peer
@@ -357,21 +384,22 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
     if case not in {"anchored", "delta"}:
         assert "outcome=client_unanchored_full_resend" in caplog.text
     assert "request_stage=follow_up" in caplog.text
-    if case in {"move", "empty-scope", "anchored", "delta", "pending-tools"}:
+    if should_move or case in {"empty-scope", "anchored", "delta", "pending-tools"}:
         request_id = response.headers["x-request-id"]
         assert f"continuity_owner_unavailable request_id={request_id!r} reason=inactive_owner_catalog" in caplog.text
         assert "reason=model_catalog" not in caplog.text
-    assert ("event=inactive_owner_catalog_rebound" in caplog.text) == (case == "move")
-    if case in {"move", "stay"}:
+        assert "reason=service_tier" not in caplog.text
+    assert ("event=inactive_owner_catalog_rebound" in caplog.text) == should_move
+    if should_move or case == "stay":
         assert response.status_code == 200, response.text
-        target = scenario.peer if case == "move" else scenario.owner
+        target = scenario.peer if should_move else scenario.owner
         assert [account for account, _ in scenario.opened] == [scenario.owner, target]
         assert len(scenario.opened[-1][1].sent_text) == 1
         sent = json.loads(scenario.opened[-1][1].sent_text[0])
         assert "previous_response_id" not in sent
         assert sent["input"] == history
         assert sent["model"] == _MODEL and sent["service_tier"] == _REQUEST["service_tier"]
-        if case == "move":
+        if should_move:
             next_response = await async_client.post(
                 "/v1/responses",
                 headers={"Authorization": scenario.headers["Authorization"]},

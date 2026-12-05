@@ -138,26 +138,29 @@ def required_owner_policy_exclusion(
     owner = next((account for account in scoped if account.id == owner_id), None)
     if owner is not None and require_security_work_authorized and not owner.security_work_authorized:
         return "security_scope"
-    if model and _mapped_model_has_registry_entry(model, registry=registry):
-        if not any(account.id == owner_id for account in _filter_accounts_for_model(scoped, model, registry=registry)):
-            if owner is not None and owner.status in {
-                AccountStatus.PAUSED,
-                AccountStatus.DEACTIVATED,
-                AccountStatus.REAUTH_REQUIRED,
-            }:
-                snapshot = registry.get_snapshot()
-                # Refresh only indexes active accounts. With no owner entry,
-                # the model filter fell back to the plans of active advertisers.
-                # That is not a recorded model denial for the inactive owner.
-                if snapshot and snapshot.account_catalogs_authoritative and owner_id not in snapshot.account_plans:
-                    return INACTIVE_OWNER_CATALOG
-            return "model_catalog"
-        if service_tier is not None and not any(
-            account.id == owner_id
-            for account in _filter_accounts_for_model(scoped, model, registry=registry, service_tier=service_tier)
-        ):
-            return "service_tier"
-    return "unknown"
+    if not model or not _mapped_model_has_registry_entry(model, registry=registry):
+        return "unknown"
+    if not any(account.id == owner_id for account in _filter_accounts_for_model(scoped, model, registry=registry)):
+        reason = "model_catalog"
+    elif service_tier is not None and not any(
+        account.id == owner_id
+        for account in _filter_accounts_for_model(scoped, model, registry=registry, service_tier=service_tier)
+    ):
+        reason = "service_tier"
+    else:
+        return "unknown"
+    if owner is not None and owner.status in {
+        AccountStatus.PAUSED,
+        AccountStatus.DEACTIVATED,
+        AccountStatus.REAUTH_REQUIRED,
+    }:
+        snapshot = registry.get_snapshot()
+        # Refresh only indexes active accounts. With no owner entry, the
+        # exclusion reflects active advertisers' plans for the model or tier,
+        # not a recorded denial for this inactive owner.
+        if snapshot and snapshot.account_catalogs_authoritative and owner_id not in snapshot.account_plans:
+            return INACTIVE_OWNER_CATALOG
+    return reason
 
 
 def _gated_limit_name_for_model(model: str | None) -> str | None:
