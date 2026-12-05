@@ -2653,6 +2653,7 @@ class _HTTPBridgeStreamingMixin:
                     switch_to_account_neutral_replay(event="inactive_owner_catalog_fresh_resend")
                     # A route change here precedes the first submit. Do not let
                     # the fresh unanchored body enter the stream replay path.
+                    request_state.require_cataloged_peer = True
                     request_state.forbid_request_replay = True
                     inactive_owner_catalog_fork = True
                     continue

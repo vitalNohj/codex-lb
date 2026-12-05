@@ -1087,6 +1087,7 @@ class _WebSocketRequestState:
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
+    require_cataloged_peer: bool = False
     forbid_request_replay: bool = False
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
