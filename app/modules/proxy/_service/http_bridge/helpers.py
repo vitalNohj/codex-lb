@@ -3448,6 +3448,14 @@ class _HTTPBridgeEmptyOwnerPoolError(ProxyResponseError):
     """The owner is unavailable and no eligible peer exists for recovery."""
 
 
+class _HTTPBridgeInactiveOwnerCatalogError(ProxyResponseError):
+    """Local proof of catalog loss, not a transferable replay authorization."""
+
+    def __init__(self, selection_error: ProxyResponseError, *, pool_empty: bool) -> None:
+        super().__init__(selection_error.status_code, selection_error.payload)
+        self.pool_empty = pool_empty
+
+
 def _http_bridge_previous_response_owner_unavailable_error(
     *,
     hold_expired: bool = False,

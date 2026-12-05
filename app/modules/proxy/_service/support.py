@@ -1087,6 +1087,7 @@ class _WebSocketRequestState:
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
+    forbid_request_replay: bool = False
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
     # replay when the replacement upstream socket also closes cleanly before
@@ -1772,7 +1773,7 @@ def _websocket_request_can_replay_before_visible_output(
     *,
     allow_clean_close_retry: bool = False,
 ) -> bool:
-    if not request_state.request_text:
+    if request_state.forbid_request_replay or not request_state.request_text:
         return False
     if request_state.transport == _REQUEST_TRANSPORT_WEBSOCKET and request_state.response_create_sent_at is None:
         return False
