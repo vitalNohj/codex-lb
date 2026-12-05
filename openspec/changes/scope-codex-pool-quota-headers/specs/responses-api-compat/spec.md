@@ -16,7 +16,18 @@ The proxy MUST use existing safe failover for a pre-output overload or usage rej
 - **THEN** the public error keeps HTTP 429 and `usage_limit_reached`
 - **AND** any reported reset is the earliest known time at which an eligible account has reset all blocking usage windows
 
-### Requirement: Only subscription-backed routes advertise Codex quota
+#### Scenario: A blocking window has no known reset
+
+- **WHEN** the selector confirms pool exhaustion and a blocking window on an eligible account has no reset timestamp
+- **THEN** the proxy does not use that account to predict a pool reset
+- **AND** if no eligible account has timing for all its blocking windows, the proxy keeps the confirmed quota error without a reset or quota-derived `Retry-After`
+
+#### Scenario: A historical secondary window does not prove the current block
+
++- **WHEN** the selector has rejected a historical secondary usage sample as evidence for the current account block
++- **THEN** the proxy does not use the sample to prove pool exhaustion or advertise a reset for that account
++
++### Requirement: Only subscription-backed routes advertise Codex quota
 
 The proxy MUST NOT attach its Codex pool usage or credits headers to HTTP responses from external model providers.
 

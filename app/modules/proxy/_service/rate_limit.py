@@ -10,6 +10,7 @@ from app.core import usage as usage_core
 from app.core.config.background_jobs import resolve_background_job_toggle
 from app.core.config.settings_cache import get_settings_cache
 from app.core.openai.model_registry import get_model_registry
+from app.core.usage.quota import pool_quota_exhaustion
 from app.core.usage.types import UsageWindowRow
 from app.db.models import Account, UsageHistory
 from app.db.session import detach_session_objects
@@ -132,18 +133,11 @@ def _first_pool_usage_reset(
                 and (usage_core.capacity_for_plan(account_map[row.account_id].plan_type, window) or 0) > 0
             ):
                 blocked_by_account[row.account_id].append((window, row))
-    if not all(blocked_by_account.values()):
+    exhaustion = pool_quota_exhaustion(blocked_by_account.values(), reset_at=lambda entry: entry[1].reset_at)
+    if exhaustion is None or exhaustion.first_recovery is None:
         return None
-
-    # An account cannot return until its last blocking window resets. Keep
-    # the winning row with the deadline so its duration cannot come from a
-    # different account or window. Unknown deadlines cannot predict a return.
-    known_returns = [
-        max(blocked, key=lambda entry: entry[1].reset_at or 0)
-        for blocked in blocked_by_account.values()
-        if all(row.reset_at is not None for _, row in blocked)
-    ]
-    return min(known_returns, key=lambda entry: entry[1].reset_at or 0) if known_returns else None
+    # Retain the actual blocking row so the duration and deadline agree.
+    return exhaustion.first_recovery[1]
 
 
 async def _has_ready_reset_credit(candidates: list[tuple[str, str]]) -> bool:

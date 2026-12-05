@@ -1748,7 +1748,8 @@ class _HTTPBridgeMixin(
                     raise _http_bridge_owner_capacity_limited_error(
                         selection
                     ) or _http_bridge_previous_response_owner_unavailable_error(
-                        hold_expired=bool(selection.owner_hold_expired)
+                        hold_expired=bool(selection.owner_hold_expired),
+                        pool_empty=selection.continuity_owner_pool_empty,
                     )
                 raise selection_failure_error(selection)
             if require_preferred_account and preferred_account_id is not None and account.id != preferred_account_id:

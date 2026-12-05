@@ -3444,15 +3444,21 @@ def _mark_http_bridge_reader_handoff_reconnect_failed(session: Any, old_reader: 
         session.closed = True
 
 
+class _HTTPBridgeEmptyOwnerPoolError(ProxyResponseError):
+    """The owner is unavailable and no eligible peer exists for recovery."""
+
+
 def _http_bridge_previous_response_owner_unavailable_error(
     *,
     hold_expired: bool = False,
+    pool_empty: bool = False,
 ) -> ProxyResponseError:
     if hold_expired:
         # The bounded transient-drain hold ran to expiry: same stable error
         # body/code, delivered as a retryable 503 with Retry-After.
         return previous_response_owner_unavailable_error(hold_expired=True)
-    return ProxyResponseError(
+    error_class = _HTTPBridgeEmptyOwnerPoolError if pool_empty else ProxyResponseError
+    return error_class(
         502,
         openai_error(
             "previous_response_owner_unavailable",
