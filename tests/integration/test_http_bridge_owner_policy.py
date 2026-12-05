@@ -55,9 +55,9 @@ class Scenario:
         self,
         *,
         exclude: Literal["model", "tier", "inactive"] | None = None,
-        model_only_plus_peer: str | None = None,
+        model_only_peer: tuple[str, str] | None = None,
     ) -> None:
-        await _publish_catalog(self.owner, self.peer, exclude=exclude, model_only_plus_peer=model_only_plus_peer)
+        await _publish_catalog(self.owner, self.peer, exclude=exclude, model_only_peer=model_only_peer)
         self.cache.invalidate(propagate=False)
 
     async def set_owner_status(self, status: AccountStatus) -> None:
@@ -77,7 +77,7 @@ async def _publish_catalog(
     peer: str,
     *,
     exclude: Literal["model", "tier", "inactive"] | None = None,
-    model_only_plus_peer: str | None = None,
+    model_only_peer: tuple[str, str] | None = None,
 ) -> None:
     model = _make_upstream_model(_MODEL, raw={"service_tiers": [{"id": "priority", "name": "Priority"}]})
     owner_models = [model]
@@ -93,10 +93,11 @@ async def _publish_catalog(
     if exclude != "inactive":
         per_plan["plus"] = owner_models
         per_account[owner] = ("plus", owner_models)
-    if model_only_plus_peer is not None:
+    if model_only_peer is not None:
+        account_id, plan = model_only_peer
         model_without_tier = [replace(model, raw={})]
-        per_plan["plus"] = model_without_tier
-        per_account[model_only_plus_peer] = ("plus", model_without_tier)
+        per_plan.setdefault(plan, model_without_tier)
+        per_account[account_id] = (plan, model_without_tier)
     await get_model_registry().update(
         per_plan,
         per_account_results=per_account,
@@ -344,7 +345,9 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
         elif case == "recorded-tier-denial":
             await scenario.publish_catalog(exclude="tier")
         else:
-            await scenario.publish_catalog(exclude="inactive", model_only_plus_peer=model_only_plus_peer)
+            await scenario.publish_catalog(
+                exclude="inactive", model_only_peer=(model_only_plus_peer, "plus") if model_only_plus_peer else None
+            )
             registry = get_model_registry()
             snapshot = registry.get_snapshot()
             assert snapshot is not None and scenario.owner not in snapshot.account_plans
@@ -425,6 +428,36 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
         if case != "stay":
             assert original is not None and original.account_id == scenario.owner
             assert original.continuity_abandonment_scope is None
+
+
+@pytest.mark.asyncio
+async def test_smart_session_inactive_owner_fork_requires_peer_tier_catalog(
+    async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The excluded reauth owner is still in the routable account snapshot. It
+    # has no catalog and would make selection fall back to plan-level routing.
+    # The Pro peer that offers this tier is outside the grant; the in-scope
+    # Pro peer does not offer it despite being on the same subscription plan.
+    peer_without_tier = await _import_account(async_client, "synthetic-c", "c@example.invalid", plan_type="pro")
+    updated = await async_client.patch(
+        f"/api/api-keys/{scenario.key_id}", json={"assignedAccountIds": [scenario.owner, peer_without_tier]}
+    )
+    assert updated.status_code == 200, updated.text
+    await scenario.set_owner_status(AccountStatus.REAUTH_REQUIRED)
+    await scenario.publish_catalog(exclude="inactive", model_only_peer=(peer_without_tier, "pro"))
+    registry = get_model_registry()
+    assert registry.account_ids_for_model_service_tier(_MODEL, "priority") == {scenario.peer}
+    assert registry.account_ids_for_model(_MODEL) == {scenario.peer, peer_without_tier}
+
+    async def unexpected_connection(*args, **kwargs):
+        pytest.fail("The fresh lane must not connect to a peer outside the key or tier policy")
+
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", unexpected_connection)
+    response = await async_client.post(
+        "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend()}
+    )
+    assert response.status_code == 502, response.text
+    assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
 
 
 @pytest.mark.asyncio

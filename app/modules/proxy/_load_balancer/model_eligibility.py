@@ -178,6 +178,19 @@ def _effective_model_service_tier(service_tier: str | None) -> str | None:
     return None if normalized_service_tier in {"", "auto", "default"} else normalized_service_tier
 
 
+def published_route_account_ids(
+    registry: ModelRegistry, *, model: str | None, service_tier: str | None
+) -> frozenset[str]:
+    """Return exact model/tier support; a plan match alone is not evidence."""
+    if model is None:
+        return frozenset()
+    accounts = registry.account_ids_for_model(model) or frozenset()
+    tier = _effective_model_service_tier(service_tier)
+    if tier is not None and accounts:
+        return accounts & (registry.account_ids_for_model_service_tier(model, tier) or frozenset())
+    return accounts
+
+
 def _catalog_omission_quota_admission(
     *,
     account_id: str,
