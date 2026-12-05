@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
+from app.core.balancer import RoutingStrategy
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value
 from app.core.plan_types import account_plan_matches_allowed, normalize_account_plan_type
-from app.db.models import Account, AdditionalUsageHistory
+from app.db.models import Account, AccountStatus, AdditionalUsageHistory
 from app.modules.proxy.additional_model_limits import get_additional_quota_key_for_model_id
 from app.modules.usage.additional_quota_keys import (
     canonicalize_additional_quota_key,
@@ -13,6 +14,7 @@ from app.modules.usage.additional_quota_keys import (
 )
 
 _ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES = frozenset({"free", "plus", "edu"})
+INACTIVE_OWNER_CATALOG = "inactive_owner_catalog"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,49 @@ def _filter_accounts_for_model(
     ).accounts
 
 
+def required_owner_policy_exclusion(
+    accounts: list[Account],
+    *,
+    registry: ModelRegistry,
+    owner_id: str,
+    scope: set[str] | None,
+    routing_strategy: RoutingStrategy,
+    model: str | None,
+    service_tier: str | None,
+    require_security_work_authorized: bool,
+) -> str:
+    """Classify a confirmed required-owner rejection without making the owner selectable."""
+    if scope is not None and owner_id not in scope:
+        return "single_account" if routing_strategy == "single_account" else "key_account_scope"
+    scoped = [account for account in accounts if scope is None or account.id in scope]
+    owner = next((account for account in scoped if account.id == owner_id), None)
+    if owner is not None and require_security_work_authorized and not owner.security_work_authorized:
+        return "security_scope"
+    if not model or not _mapped_model_has_registry_entry(model, registry=registry):
+        return "unknown"
+    if not any(account.id == owner_id for account in _filter_accounts_for_model(scoped, model, registry=registry)):
+        reason = "model_catalog"
+    elif service_tier is not None and not any(
+        account.id == owner_id
+        for account in _filter_accounts_for_model(scoped, model, registry=registry, service_tier=service_tier)
+    ):
+        reason = "service_tier"
+    else:
+        return "unknown"
+    if owner is not None and owner.status in {
+        AccountStatus.PAUSED,
+        AccountStatus.DEACTIVATED,
+        AccountStatus.REAUTH_REQUIRED,
+    }:
+        snapshot = registry.get_snapshot()
+        # Refresh only indexes active accounts. With no owner entry, the
+        # exclusion reflects active advertisers' plans for the model or tier,
+        # not a recorded denial for this inactive owner.
+        if snapshot and snapshot.account_catalogs_authoritative and owner_id not in snapshot.account_plans:
+            return INACTIVE_OWNER_CATALOG
+    return reason
+
+
 def _gated_limit_name_for_model(model: str | None) -> str | None:
     return get_additional_quota_key_for_model_id(model)
 
@@ -131,6 +176,19 @@ def _effective_model_service_tier(service_tier: str | None) -> str | None:
         return None
     normalized_service_tier = canonical_service_tier_value(service_tier)
     return None if normalized_service_tier in {"", "auto", "default"} else normalized_service_tier
+
+
+def published_route_account_ids(
+    registry: ModelRegistry, *, model: str | None, service_tier: str | None
+) -> frozenset[str]:
+    """Return exact model/tier support; a plan match alone is not evidence."""
+    if model is None:
+        return frozenset()
+    accounts = registry.account_ids_for_model(model) or frozenset()
+    tier = _effective_model_service_tier(service_tier)
+    if tier is not None and accounts:
+        return accounts & (registry.account_ids_for_model_service_tier(model, tier) or frozenset())
+    return accounts
 
 
 def _catalog_omission_quota_admission(

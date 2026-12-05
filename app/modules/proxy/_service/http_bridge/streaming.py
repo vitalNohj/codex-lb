@@ -102,6 +102,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_payload_looks_like_full_resend,
     _http_bridge_payload_without_previous_response_id,
     _http_bridge_previous_response_error_envelope,
+    _http_bridge_previous_response_owner_unavailable_error,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
     _http_bridge_request_stage,
@@ -114,6 +115,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_rollover_after_context_overflow,
     _http_bridge_turn_state_anchor_for_owner_failure,
     _HTTPBridgeEmptyOwnerPoolError,
+    _HTTPBridgeInactiveOwnerCatalogError,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
     _make_http_bridge_session_header_fallback_key,
@@ -2532,6 +2534,7 @@ class _HTTPBridgeStreamingMixin:
             )
             switch_to_account_neutral_replay()
 
+        inactive_owner_catalog_fork = False
         if required_continuity_owner_missing:
             owner_unavailable = ProxyResponseError(
                 502,
@@ -2604,8 +2607,13 @@ class _HTTPBridgeStreamingMixin:
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
+                    require_cataloged_peer=inactive_owner_catalog_fork,
                 )
             except ProxyResponseError as exc:
+                if inactive_owner_catalog_fork:
+                    # Raw HTTP fallback cannot enforce the peer's exact catalog.
+                    setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                    raise
                 # Session creation failed before the turn was submitted
                 # upstream; record that provenance so the outer wrapper knows
                 # a raw-HTTP replay cannot dispatch the turn twice.
@@ -2622,6 +2630,29 @@ class _HTTPBridgeStreamingMixin:
                     # No peer can serve this scope. Leave the durable owner
                     # intact instead of retiring it only to retry an empty pool.
                     raise
+                if isinstance(exc, _HTTPBridgeInactiveOwnerCatalogError):
+                    if forwarded_request:
+                        # Do not serialize this proof as an ordinary 502,
+                        # which the originating replica may use for recovery.
+                        raise
+                    if (
+                        exc.pool_empty
+                        or request_state.previous_response_id is not None
+                        or durable_lookup is None
+                        or durable_lookup.account_id != request_state.preferred_account_id
+                        or durable_lookup.latest_pending_tool_calls
+                        or durable_full_resend_fresh_bridge_proof is None
+                        or not durable_full_resend_fresh_bridge_proof.matches(payload, durable_lookup)
+                        or not durable_full_resend_allows_account_neutral_replay()
+                    ):
+                        raise _http_bridge_previous_response_owner_unavailable_error() from exc
+                    switch_to_account_neutral_replay(event="inactive_owner_catalog_fresh_resend")
+                    # A route change here precedes the first submit. Do not let
+                    # the fresh unanchored body enter the stream replay path.
+                    request_state.require_cataloged_peer = True
+                    request_state.forbid_request_replay = True
+                    inactive_owner_catalog_fork = True
+                    continue
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
                 if not owner_unavailable_allows_account_neutral_replay(exc):
@@ -2697,6 +2728,14 @@ class _HTTPBridgeStreamingMixin:
                 switch_to_account_neutral_replay()
                 continue
             break
+        if inactive_owner_catalog_fork and isinstance(session_or_forward, _HTTPBridgeSession):
+            _log_http_bridge_event(
+                "inactive_owner_catalog_rebound",
+                session_or_forward.key,
+                account_id=session_or_forward.account.id,
+                model=effective_payload.model,
+                detail="outcome=eligible_peer_selected",
+            )
         if isinstance(session_or_forward, _HTTPBridgeOwnerForward):
             await _current_origin_legacy_owner_anchor_lookup(
                 durable_bridge=self._durable_bridge,
@@ -3485,6 +3524,7 @@ class _HTTPBridgeStreamingMixin:
             bridge_session_key.strength == "soft"
             and request_state.previous_response_id is None
             and not file_required_preferred_account
+            and not request_state.forbid_request_replay
         )
         try:
             yielded_any = False
@@ -3619,6 +3659,11 @@ class _HTTPBridgeStreamingMixin:
                     default_message="Upstream error",
                 )
                 return
+            if request_state.forbid_request_replay:
+                # Do not route a forked resend through context rollover or
+                # raw HTTP fallback after handing it to the bridge.
+                setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                raise
             async with session.pending_lock:
                 request_was_enqueued = request_state in session.pending_requests
             if _http_bridge_can_replace_retired_gate_session(

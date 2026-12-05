@@ -74,6 +74,7 @@ from app.modules.proxy._load_balancer.error_rate import (
 from app.modules.proxy._load_balancer.latency_cohort import apply_latency_cohort_weights
 from app.modules.proxy._load_balancer.model_eligibility import (
     _ADDITIONAL_QUOTA_EXEMPT_PLAN_TYPES,
+    INACTIVE_OWNER_CATALOG,
     CatalogOmissionQuotaAdmission,
     _additional_quota_applies_to_plan,  # noqa: F401
     _additional_quota_eligibility,
@@ -84,6 +85,7 @@ from app.modules.proxy._load_balancer.model_eligibility import (
     _latest_additional_by_key,
     _ModelAccountFilterResult,
     _normalize_model_id,  # noqa: F401
+    required_owner_policy_exclusion,
 )
 from app.modules.proxy._load_balancer.model_eligibility import (
     _filter_accounts_for_model as _filter_accounts_for_model_impl,
@@ -224,6 +226,7 @@ class AccountSelection:
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     continuity_owner_no_longer_exists: bool = False
     continuity_owner_pool_empty: bool = False
+    inactive_owner_catalog: bool = False
     # ``hard_affinity_saturated`` whose resolved owner is one of the caller's
     # own ``exclude_account_ids``: the wait a transient owner outage earns
     # cannot clear this one (``_hard_affinity_owner_excluded_by_caller``).
@@ -261,6 +264,8 @@ class _SelectionInputs(SelectionInputsProtocol):
     runtime_accounts: list[Account] | None = None
     error_message: str | None = None
     error_code: str | None = None
+    continuity_owner_pool_empty: bool = False
+    inactive_owner_catalog: bool = False
     ignore_standard_quota_account_ids: frozenset[str] = frozenset()
     ignore_standard_quota_status: bool = False
     persist_standard_quota_status: bool = True
@@ -301,36 +306,6 @@ def _required_continuity_owner_failure(
     if required_account_id not in {account.id for account in runtime_accounts}:
         return CONTINUITY_OWNER_UNAVAILABLE, "Required continuity owner account no longer exists"
     return CONTINUITY_OWNER_POLICY_CONFLICT, "Required continuity owner is outside the eligible account policy"
-
-
-def _required_owner_policy_exclusion(
-    inputs: _SelectionInputs,
-    *,
-    owner_id: str,
-    scope: set[str] | None,
-    routing_strategy: RoutingStrategy,
-    model: str | None,
-    service_tier: str | None,
-    require_security_work_authorized: bool,
-) -> str:
-    # Log only the predicate, not the identity or catalog values. This is a
-    # diagnostic on an already-rejected selection, never a second policy.
-    if scope is not None and owner_id not in scope:
-        return "single_account" if routing_strategy == "single_account" else "key_account_scope"
-    scoped = [account for account in inputs.runtime_accounts or () if scope is None or account.id in scope]
-    if model and _mapped_model_has_registry_entry(model):
-        model_ids = {account.id for account in _filter_accounts_for_model(scoped, model)}
-        if owner_id not in model_ids:
-            return "model_catalog"
-        if service_tier is not None and not any(
-            account.id == owner_id for account in _filter_accounts_for_model(scoped, model, service_tier=service_tier)
-        ):
-            return "service_tier"
-    if require_security_work_authorized and any(
-        account.id == owner_id and not account.security_work_authorized for account in scoped
-    ):
-        return "security_scope"
-    return "unknown"
 
 
 SelectionInputs = _SelectionInputs
@@ -789,6 +764,7 @@ class LoadBalancer:
                         latest_secondary={},
                         error_message=error_message,
                         error_code=error_code,
+                        continuity_owner_pool_empty=not selection_inputs.accounts,
                     )
             return selection_inputs
 
@@ -810,8 +786,9 @@ class LoadBalancer:
                 reason = (
                     "selection_snapshot_changed"
                     if generation != self._selection_inputs_cache.generation
-                    else _required_owner_policy_exclusion(
-                        inputs,
+                    else required_owner_policy_exclusion(
+                        inputs.runtime_accounts or [],
+                        registry=get_model_registry(),
                         owner_id=required_account_id,
                         scope=scoped_account_ids,
                         routing_strategy=routing_strategy,
@@ -820,7 +797,11 @@ class LoadBalancer:
                         require_security_work_authorized=require_security_work_authorized,
                     )
                 )
-                logger.warning("continuity_owner_policy_conflict request_id=%r reason=%s", get_request_id(), reason)
+                if reason == INACTIVE_OWNER_CATALOG:
+                    logger.info("continuity_owner_unavailable request_id=%r reason=%s", get_request_id(), reason)
+                    inputs = replace(inputs, inactive_owner_catalog=True)
+                else:
+                    logger.warning("continuity_owner_policy_conflict request_id=%r reason=%s", get_request_id(), reason)
             return replace(inputs, soft_drain_enabled=resilience.soft_drain_enabled)
 
         selection_inputs = await load_selection_inputs()
@@ -844,6 +825,9 @@ class LoadBalancer:
                 error_message=selection_inputs.error_message,
                 error_code=selection_inputs.error_code,
                 continuity_owner_no_longer_exists=selection_inputs.error_code == CONTINUITY_OWNER_UNAVAILABLE,
+                continuity_owner_pool_empty=selection_inputs.inactive_owner_catalog
+                and selection_inputs.continuity_owner_pool_empty,
+                inactive_owner_catalog=selection_inputs.inactive_owner_catalog,
             )
 
         selected_snapshot: Account | None = None
