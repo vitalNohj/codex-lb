@@ -2607,8 +2607,13 @@ class _HTTPBridgeStreamingMixin:
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
+                    require_cataloged_peer=inactive_owner_catalog_fork,
                 )
             except ProxyResponseError as exc:
+                if inactive_owner_catalog_fork:
+                    # Raw HTTP fallback cannot enforce the peer's exact catalog.
+                    setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                    raise
                 # Session creation failed before the turn was submitted
                 # upstream; record that provenance so the outer wrapper knows
                 # a raw-HTTP replay cannot dispatch the turn twice.
@@ -3655,7 +3660,8 @@ class _HTTPBridgeStreamingMixin:
                 return
             if request_state.forbid_request_replay:
                 # Do not route a forked resend through context rollover or
-                # another retry branch after handing it to the bridge.
+                # raw HTTP fallback after handing it to the bridge.
+                setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
                 raise
             async with session.pending_lock:
                 request_was_enqueued = request_state in session.pending_requests

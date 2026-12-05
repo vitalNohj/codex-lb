@@ -588,6 +588,7 @@ from app.modules.proxy._service.support import (
     _request_log_useragent_fields,  # noqa: F401
     _RequestLogFailureMetadata,
     _RetryableStreamError,  # noqa: F401
+    _selection_account_scope,
     _selection_api_key_fair_share_threshold_pct,
     _stream_settlement_error_payload,  # noqa: F401
     _StreamSettlement,  # noqa: F401
@@ -1456,6 +1457,8 @@ class ProxyService(
             required_capability_kwargs["require_security_work_authorized"] = kwargs.pop(
                 "require_security_work_authorized"
             )
+        if "routing_account_ids" in kwargs:
+            required_capability_kwargs["routing_account_ids"] = kwargs.pop("routing_account_ids")
         return await _call_with_supported_optional_kwargs(
             self._select_account_with_budget,
             deadline,
@@ -1750,6 +1753,7 @@ class ProxyService(
         service_tier: str | None = None,
         additional_limit_name: str | None = None,
         exclude_account_ids: Collection[str] | None = None,
+        routing_account_ids: frozenset[str] | None = None,
         preferred_account_id: str | None = None,
         preferred_account_is_continuity_owner: bool = False,
         preferred_account_overrides_single_account_routing: bool = False,
@@ -1766,11 +1770,7 @@ class ProxyService(
                 "%s request budget exhausted before account selection request_id=%s", kind.title(), request_id
             )
             _raise_proxy_budget_exhausted()
-        scoped_account_ids = (
-            set(api_key.assigned_account_ids)
-            if api_key is not None and api_key.account_assignment_scope_enabled
-            else None
-        )
+        scoped_account_ids = _selection_account_scope(api_key, routing_account_ids)
         effective_traffic_class = (
             TRAFFIC_CLASS_OPPORTUNISTIC
             if api_key is not None and api_key.traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC

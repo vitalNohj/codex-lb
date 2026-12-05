@@ -2035,6 +2035,15 @@ def _selection_api_key_fair_share_threshold_pct(
     return _api_key_fair_share_threshold_pct_from_settings(settings)
 
 
+def _selection_account_scope(
+    api_key: ApiKeyData | None, routing_account_ids: frozenset[str] | None = None
+) -> set[str] | None:
+    if api_key is None or not api_key.account_assignment_scope_enabled:
+        return set(routing_account_ids) if routing_account_ids is not None else None
+    assigned = set(api_key.assigned_account_ids)
+    return assigned & routing_account_ids if routing_account_ids is not None else assigned
+
+
 def opportunistic_admission_account_scope(settings: object, api_key: ApiKeyData | None) -> set[str] | None:
     """Account ids an opportunistic admission check may consider; ``None`` is the whole pool.
 
@@ -2045,9 +2054,7 @@ def opportunistic_admission_account_scope(settings: object, api_key: ApiKeyData 
     always applied, hoisted so read-only callers (the pool-exhaustion probe)
     share one definition with the admission gate.
     """
-    scoped_account_ids = (
-        set(api_key.assigned_account_ids) if api_key is not None and api_key.account_assignment_scope_enabled else None
-    )
+    scoped_account_ids = _selection_account_scope(api_key)
     if getattr(settings, "routing_strategy", None) != "single_account":
         return scoped_account_ids
     selected_account_id = (getattr(settings, "single_account_id", None) or "").strip()

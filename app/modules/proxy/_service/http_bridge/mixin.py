@@ -45,6 +45,7 @@ from app.core.metrics.prometheus import (
     bridge_prompt_cache_locality_miss_total,
     bridge_soft_local_rebind_total,
 )
+from app.core.openai.model_registry import get_model_registry
 from app.core.utils.locks import fast_lock
 from app.core.utils.request_id import ensure_request_scope_id
 from app.db.models import (
@@ -55,6 +56,7 @@ from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyRequestUsageBudget,
 )
+from app.modules.proxy._load_balancer.model_eligibility import published_route_account_ids
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -171,6 +173,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
+    _selection_account_scope,
     _sleep_for_account_selection_recovery,
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
@@ -367,6 +370,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -400,6 +404,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -432,6 +437,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -1515,6 +1521,8 @@ class _HTTPBridgeMixin(
                     "deferred_account_backoff_lifecycle": deferred_account_backoff_lifecycle,
                     "defer_account_health_writes": defer_account_health_writes,
                 }
+                if require_cataloged_peer:
+                    create_kwargs["require_cataloged_peer"] = True
                 try:
                     create_signature = inspect.signature(create_session)
                 except (TypeError, ValueError):
@@ -1644,6 +1652,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession":
         request_state = _WebSocketRequestState(
             request_id=f"http_bridge_connect_{uuid4().hex}",
@@ -1700,6 +1709,16 @@ class _HTTPBridgeMixin(
                 "estimated_lease_tokens": _estimated_lease_tokens_from_request_usage_budget(request_usage_budget),
                 "fallback_on_preferred_account_unavailable": fallback_on_preferred_account_unavailable,
             }
+            if require_cataloged_peer:
+                # Scope the catalog filter to proven peers before it runs. An
+                # excluded reauth owner must not force a plan-level fallback.
+                catalog_ids = published_route_account_ids(
+                    get_model_registry(), model=request_model, service_tier=request_service_tier
+                )
+                catalog_ids -= excluded_account_ids
+                if not _selection_account_scope(api_key, catalog_ids):
+                    raise _http_bridge_previous_response_owner_unavailable_error(pool_empty=True)
+                select_kwargs["routing_account_ids"] = catalog_ids
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
             account = selection.account
@@ -1754,6 +1773,13 @@ class _HTTPBridgeMixin(
                     account,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                 )
+                if require_cataloged_peer and account.id not in published_route_account_ids(
+                    get_model_registry(), model=request_model, service_tier=request_service_tier
+                ):
+                    await self._load_balancer.release_account_lease(selected_account_lease)
+                    selected_account_lease = None
+                    excluded_account_ids.add(account.id)
+                    continue
                 connect_headers = _websocket_safe_headers_with_turn_state(
                     headers, _sticky_key_from_turn_state_header(headers)
                 )
