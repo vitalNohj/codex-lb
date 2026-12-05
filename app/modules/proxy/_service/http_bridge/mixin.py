@@ -35,6 +35,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
+from app.core.clients.proxy_websocket import UpstreamWebSocket
 from app.core.clock import clock_for, scheduler_for
 from app.core.errors import openai_error
 from app.core.metrics.prometheus import (
@@ -49,6 +50,7 @@ from app.core.openai.model_registry import get_model_registry
 from app.core.utils.locks import fast_lock
 from app.core.utils.request_id import ensure_request_scope_id
 from app.db.models import (
+    Account,
     DashboardSettings,
     StickySessionKind,
 )
@@ -129,6 +131,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _refresh_reused_http_bridge_session_with_handoff,
     _register_http_bridge_turn_state_aliases_locked,
     _require_http_bridge_bound_account_not_excluded,
+    _require_http_bridge_cataloged_peer,
     _reserve_http_bridge_unanchored_handoff,
     _settle_failed_http_bridge_creation,
     _turn_keys,
@@ -1665,6 +1668,7 @@ class _HTTPBridgeMixin(
             thread_affinity_last_touch_at=clock_for(self).monotonic(),
             api_key_reservation_last_touch_at=clock_for(self).monotonic(),
             transport=_REQUEST_TRANSPORT_HTTP,
+            require_cataloged_peer=require_cataloged_peer,
         )
         deadline = (
             request_deadline
@@ -1685,6 +1689,18 @@ class _HTTPBridgeMixin(
             preferred_account_id,
             affinity.reallocate_sticky,
         )
+        connect_headers = _websocket_safe_headers_with_turn_state(headers, _sticky_key_from_turn_state_header(headers))
+
+        async def open_upstream(account: Account) -> UpstreamWebSocket:
+            _require_http_bridge_cataloged_peer(request_state, account.id)
+            return await _call_with_supported_optional_kwargs(
+                self._open_upstream_websocket_with_budget,
+                account,
+                connect_headers,
+                optional_kwargs={"request_state": request_state},
+                timeout_seconds=self._remaining_budget_seconds(deadline),
+            )
+
         selected_account_lease: AccountLease | None = None
         while True:
             select_kwargs = {
@@ -1773,27 +1789,7 @@ class _HTTPBridgeMixin(
                     account,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                 )
-                if require_cataloged_peer and account.id not in published_route_account_ids(
-                    get_model_registry(), model=request_model, service_tier=request_service_tier
-                ):
-                    await self._load_balancer.release_account_lease(selected_account_lease)
-                    selected_account_lease = None
-                    excluded_account_ids.add(account.id)
-                    continue
-                connect_headers = _websocket_safe_headers_with_turn_state(
-                    headers, _sticky_key_from_turn_state_header(headers)
-                )
-                upstream = await _call_with_supported_optional_kwargs(
-                    self._open_upstream_websocket_with_budget,
-                    account,
-                    connect_headers,
-                    optional_kwargs={"request_state": request_state},
-                    timeout_seconds=self._remaining_budget_seconds(deadline),
-                )
-                _record_same_account_takeover(
-                    preferred_account_id=preferred_account_id,
-                    selected_account_id=account.id,
-                )
+                upstream = await open_upstream(account)
                 break
             except ProxyResponseError as exc:
                 if await proxy_connect_failover.handle(
@@ -1817,19 +1813,7 @@ class _HTTPBridgeMixin(
                         force=True,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
-                    connect_headers = _websocket_safe_headers_with_turn_state(
-                        headers, _sticky_key_from_turn_state_header(headers)
-                    )
-                    upstream = await self._open_upstream_websocket_with_budget(
-                        account,
-                        connect_headers,
-                        timeout_seconds=self._remaining_budget_seconds(deadline),
-                        request_state=request_state,
-                    )
-                    _record_same_account_takeover(
-                        preferred_account_id=preferred_account_id,
-                        selected_account_id=account.id,
-                    )
+                    upstream = await open_upstream(account)
                     break
                 except ProxyResponseError as retry_exc:
                     if await proxy_connect_failover.handle(
@@ -1942,6 +1926,7 @@ class _HTTPBridgeMixin(
                 await self._load_balancer.release_account_lease(selected_account_lease)
                 selected_account_lease = None
                 raise
+        _record_same_account_takeover(preferred_account_id=preferred_account_id, selected_account_id=account.id)
         session = _HTTPBridgeSession(
             key=key,
             headers=connect_headers,

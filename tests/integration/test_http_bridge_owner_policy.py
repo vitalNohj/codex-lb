@@ -10,6 +10,8 @@ import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy import select, update
 
+from app.core.clients.proxy import ProxyResponseError
+from app.core.errors import openai_error
 from app.core.openai.model_registry import get_model_registry
 from app.core.types import JsonValue
 from app.db.models import Account, AccountStatus, DashboardSettings, HttpBridgeSessionRecord
@@ -456,6 +458,52 @@ async def test_smart_session_inactive_owner_fork_requires_peer_tier_catalog(
     response = await async_client.post(
         "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend()}
     )
+    assert response.status_code == 502, response.text
+    assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("withdraw_at", ["connect", "forced-refresh"])
+async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission(
+    async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch, withdraw_at: str
+) -> None:
+    await scenario.set_owner_status(AccountStatus.PAUSED)
+    await scenario.publish_catalog(exclude="inactive")
+    peer_header = (await _get_account(scenario.peer)).chatgpt_account_id
+    upstream = _FakeBridgeUpstreamWebSocket("resp_ineligible_peer")
+    attempts: list[str] = []
+
+    async def withdraw_tier() -> None:
+        model = _make_upstream_model(_MODEL)
+        await get_model_registry().update(
+            {"pro": [model]},
+            per_account_results={scenario.peer: ("pro", [model])},
+            active_account_plans={scenario.peer: "pro"},
+        )
+        scenario.cache.invalidate(propagate=False)
+        assert get_model_registry().account_ids_for_model_service_tier(_MODEL, "priority") == set()
+
+    async def ensure_fresh(self, target, *, force=False, **kwargs):
+        if force:
+            assert withdraw_at == "forced-refresh"
+            await withdraw_tier()
+        return target
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        attempts.append(account_id_header)
+        if withdraw_at == "connect":
+            await withdraw_tier()
+        elif len(attempts) == 1:
+            raise ProxyResponseError(401, openai_error("invalid_api_key", "Synthetic upstream credential expiry"))
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    response = await async_client.post(
+        "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend()}
+    )
+    assert attempts == [peer_header]
+    assert not upstream.sent_text
     assert response.status_code == 502, response.text
     assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
 

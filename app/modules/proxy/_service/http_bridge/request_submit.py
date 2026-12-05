@@ -114,6 +114,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _record_http_bridge_prewarm_outcome,
     _register_http_bridge_turn_state_aliases_locked,
     _release_http_bridge_unanchored_handoff,
+    _require_http_bridge_cataloged_peer,
 )
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_poison_quarantined,
@@ -437,6 +438,9 @@ async def _send_http_bridge_request_text_with_archive_id(
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
     _enforce_http_bridge_response_create_text_size(request_state, text_data)
+    # A refresh may change the catalog while the socket or send gate was pending.
+    if request_state.require_cataloged_peer:
+        _require_http_bridge_cataloged_peer(request_state, session.account.id)
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
