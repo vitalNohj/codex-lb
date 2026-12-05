@@ -1722,9 +1722,8 @@ class _HTTPBridgeMixin(
                 "lease_kind": "stream",
                 "estimated_lease_tokens": _estimated_lease_tokens_from_request_usage_budget(request_usage_budget),
                 "fallback_on_preferred_account_unavailable": fallback_on_preferred_account_unavailable,
+                **({"avoid_long_primary_exhaustion": True} if key.affinity_kind == _SHORT_WINDOW_QUOTA_FORK else {}),
             }
-            if key.affinity_kind == _SHORT_WINDOW_QUOTA_FORK:
-                select_kwargs["avoid_long_primary_exhaustion"] = True
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
             account = selection.account
