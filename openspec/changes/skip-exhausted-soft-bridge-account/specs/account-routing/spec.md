@@ -17,6 +17,7 @@ Before submitting a self-contained HTTP Responses turn with soft prompt-cache af
 - **GIVEN** every eligible account would be skipped for confirmed exhaustion
 - **WHEN** a self-contained new turn arrives on the exhausted warm lane
 - **THEN** the bridge reports a quota error without submitting the turn outside the request scope
+- **AND** if any eligible account has a proven refill, the reset hint reports the earliest time all blocking windows of one such account clear
 
 #### Scenario: Eligible accounts are blocked by different quota windows
 

@@ -46,6 +46,8 @@ pytestmark = pytest.mark.integration
         (True, "scope"),
         (True, "model"),
         (True, "all-exhausted"),
+        (True, "all-exhausted-timed-weekly"),
+        (True, "all-exhausted-earliest-usable"),
         (True, "mixed-refill"),
         (True, "mixed-refill-weekly-first"),
         (True, "weekly-unusable"),
@@ -68,7 +70,12 @@ async def test_native_short_window_with_soft_affinity(async_client, app_instance
     reset_at = wall_time + 7200
 
     async def sample(
-        account_id: str, primary: float, weekly: float | None, *, reset: int | None, weekly_reset: int | None = None
+        account_id: str,
+        primary: float,
+        weekly: float | None,
+        *,
+        reset: int | None,
+        weekly_reset_in: int | None = 5 * 86400,
     ) -> None:
         async with SessionLocal() as session:
             usage = UsageRepository(session)
@@ -82,7 +89,7 @@ async def test_native_short_window_with_soft_affinity(async_client, app_instance
                 recorded_at=recorded_at,
                 window="secondary",
                 window_minutes=None if weekly is None else 10080,
-                reset_at=None if weekly is None else (weekly_reset or wall_time + 5 * 86400),
+                reset_at=None if weekly is None or weekly_reset_in is None else wall_time + weekly_reset_in,
             )
         # Run the real callback that refreshes the usage view on every replica.
         get_account_selection_cache().invalidate()
@@ -184,11 +191,28 @@ async def test_native_short_window_with_soft_affinity(async_client, app_instance
     first_reset = {"at-one-hour": wall_time + 3600, "over-one-hour": wall_time + 3601, "unknown-reset": None}.get(
         case, reset_at
     )
-    if case != "healthy":
-        await sample(first, 100.0, None if case == "weekly-unusable" else 31.0, reset=first_reset)
-    if case in {"all-exhausted", "weekly-unusable"}:
-        await sample(second, 100.0, 100.0 if case == "weekly-unusable" else 45.0, reset=wall_time + 5400)
-    weekly_refill = {"mixed-refill": wall_time + 5 * 86400, "mixed-refill-weekly-first": wall_time + 1800}.get(case)
+    if case == "all-exhausted-earliest-usable":
+        await sample(first, 100.0, 100.0, reset=first_reset, weekly_reset_in=10800)
+    elif case != "healthy":
+        first_weekly_used = None if case in {"weekly-unusable", "all-exhausted-timed-weekly"} else 31.0
+        await sample(first, 100.0, first_weekly_used, reset=first_reset)
+    exhausted_peer = {
+        "all-exhausted": (5400, 45.0, 5 * 86400),
+        "all-exhausted-timed-weekly": (5400, 100.0, 2 * 86400),
+        "all-exhausted-earliest-usable": (9000, 100.0, 5400),
+        "weekly-unusable": (5400, 100.0, None),
+    }.get(case)
+    if exhausted_peer is not None:
+        peer_primary_reset_in, peer_weekly_used, peer_weekly_reset_in = exhausted_peer
+        await sample(
+            second,
+            100.0,
+            peer_weekly_used,
+            reset=wall_time + peer_primary_reset_in,
+            weekly_reset_in=peer_weekly_reset_in,
+        )
+    weekly_refill_in = {"mixed-refill": 5 * 86400, "mixed-refill-weekly-first": 1800}.get(case)
+    weekly_refill = wall_time + weekly_refill_in if weekly_refill_in is not None else None
     if weekly_refill is not None:
         # This account is already in its ordinary upstream quota cooldown.
         async with SessionLocal() as session:
@@ -197,7 +221,7 @@ async def test_native_short_window_with_soft_affinity(async_client, app_instance
             account.status = AccountStatus.QUOTA_EXCEEDED
             account.reset_at = weekly_refill
             await session.commit()
-        await sample(second, 30.0, 100.0, reset=wall_time + 900, weekly_reset=weekly_refill)
+        await sample(second, 30.0, 100.0, reset=wall_time + 900, weekly_reset_in=weekly_refill_in)
     if case == "stale-exhaustion":
         wall_time += usage_freshness_horizon_seconds() + 1
     if case == "paused":
@@ -208,11 +232,16 @@ async def test_native_short_window_with_soft_affinity(async_client, app_instance
     follow_up = await async_client.post("/v1/responses", headers=headers, json=payload)
 
     assert (await _get_account(first)).status == (AccountStatus.PAUSED if case == "paused" else AccountStatus.ACTIVE)
-    if case in {"all-exhausted", "weekly-unusable", "scope", "model"} or weekly_refill is not None:
+    if exhausted_peer is not None or case in {"scope", "model"} or weekly_refill is not None:
         assert follow_up.status_code == 429, follow_up.text
         error = follow_up.json()["error"]
         assert error["code"] == "usage_limit_reached"
-        expected_reset = {"all-exhausted": wall_time + 5400, "weekly-unusable": None}.get(case, reset_at)
+        expected_reset = {
+            "all-exhausted": wall_time + 5400,
+            "all-exhausted-timed-weekly": wall_time + 2 * 86400,
+            "all-exhausted-earliest-usable": wall_time + 9000,
+            "weekly-unusable": None,
+        }.get(case, reset_at)
         if weekly_refill is not None:
             expected_reset = min(reset_at, weekly_refill)
         assert error.get("resets_at") == expected_reset

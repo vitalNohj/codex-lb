@@ -16,6 +16,7 @@ from app.core.balancer import (
     SelectionResult,
     TrafficClass,
 )
+from app.core.usage.quota import pool_quota_exhaustion
 from app.db.models import Account, AccountStatus
 from app.modules.proxy._load_balancer.overload_backoff import filter_overload_backoff_candidates
 from app.modules.proxy._load_balancer.sticky_selection import (
@@ -169,7 +170,7 @@ async def run_unbound_selection_path(
                 eligible = [
                     state for state in states if state.status not in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED)
                 ]
-                exhausted: dict[str, int | None] = {}
+                exhausted: dict[str, tuple[int | None, ...]] = {}
                 for state in eligible:
                     if state.ignore_standard_quota or state.status == AccountStatus.REAUTH_REQUIRED:
                         continue
@@ -177,9 +178,10 @@ async def run_unbound_selection_path(
                     secondary = selection_inputs.latest_secondary.get(account_id)
                     observation = primary_window_exhaustion(selection_inputs.latest_primary.get(account_id), secondary)
                     if observation is not None and observation.is_long(selection_now):
-                        exhausted[account_id] = observation.refill_at(secondary, now=selection_now)
-                # A 5h refill is useful only if the independent weekly window has capacity.
-                skipped_refill_at = min((refill for refill in exhausted.values() if refill is not None), default=None)
+                        exhausted[account_id] = observation.blocking_window_resets(secondary, now=selection_now)
+                skipped_quota = pool_quota_exhaustion(exhausted.values(), reset_at=lambda deadline: deadline)
+                if skipped_quota is not None and skipped_quota.first_recovery is not None:
+                    skipped_refill_at = skipped_quota.first_recovery[0]
                 if exhausted and len(exhausted) == len(eligible) and allow_usage_exhaustion_error:
                     return UnboundSelectionOutcome(
                         selection_inputs=selection_inputs,

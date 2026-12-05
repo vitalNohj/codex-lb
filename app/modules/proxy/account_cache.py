@@ -114,17 +114,22 @@ class PrimaryWindowExhaustion:
     def is_long(self, now: float) -> bool:
         return self.reset_at - now > 3600 and now - self.sampled_at <= usage_freshness_horizon_seconds()
 
-    def refill_at(self, secondary: UsageHistory | AdditionalUsageHistory | None, *, now: float) -> int | None:
-        # A missing-window placeholder is not evidence of weekly headroom.
+    def blocking_window_resets(
+        self, secondary: UsageHistory | AdditionalUsageHistory | None, *, now: float
+    ) -> tuple[int | None, ...]:
+        # Missing or unusable weekly evidence cannot prove when both windows clear.
         if (
-            isinstance(secondary, UsageHistory)
-            and is_weekly_window_minutes(secondary.window_minutes)
-            and secondary.reset_at is not None
-            and 0.0 <= secondary.used_percent < 100.0
-            and now - _usage_sample_epoch(secondary.recorded_at) <= usage_freshness_horizon_seconds()
+            not isinstance(secondary, UsageHistory)
+            or not is_weekly_window_minutes(secondary.window_minutes)
+            or secondary.reset_at is None
+            or not math.isfinite(secondary.used_percent)
+            or secondary.used_percent < 0.0
+            or now - _usage_sample_epoch(secondary.recorded_at) > usage_freshness_horizon_seconds()
         ):
-            return self.reset_at
-        return None
+            return self.reset_at, None
+        if secondary.used_percent >= 100.0:
+            return self.reset_at, secondary.reset_at
+        return (self.reset_at,)
 
 
 def primary_window_exhaustion(
