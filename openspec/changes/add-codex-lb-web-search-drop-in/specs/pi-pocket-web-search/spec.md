@@ -1,28 +1,28 @@
 ## ADDED Requirements
 
-### Requirement: Codex LB Web Search registers distinct tools
+### Requirement: OpenAI Web Search registers distinct tools
 
-The self-contained `codex-lb-web-search.ts` drop-in MUST support Pi Pocket
-0.28.0 and later. It MUST offer `codex_lb_web_search` and
-`codex_lb_web_fetch` with the same search and public fetch behavior as the
-original `web-search.ts`, which MUST remain unchanged.
+The self-contained `openai-web-search.ts` drop-in MUST support Pi Pocket
+0.28.0 and later. It MUST offer `openai_web_search` and `openai_web_fetch`
+with the same search and public fetch behavior as the original `web-search.ts`,
+which MUST remain unchanged.
 
-#### Scenario: Load without the original Codex LB drop-in
+#### Scenario: Load without conflicting drop-ins
 
-- **WHEN** the owner turns on Codex LB Web Search and the original Codex LB drop-in is not installed
-- **THEN** only the two prefixed tool names are registered by Codex LB Web Search
+- **WHEN** the owner turns on OpenAI Web Search and neither older drop-in is installed
+- **THEN** only `openai_web_search` and `openai_web_fetch` are registered by OpenAI Web Search
 - **AND** an unrelated or unreadable `web-search.ts` does not block the load
 
-### Requirement: Codex LB Web Search detects the original drop-in
+### Requirement: OpenAI Web Search detects older drop-ins
 
-The drop-in MUST check for the published versions of the original Codex LB
-`web-search.ts` when it loads. If the original is present, the new drop-in
-MUST NOT register tools in that load and MUST give the owner one message
-that tells them to remove the older file.
+The drop-in MUST check for a published version of the original `web-search.ts`
+and for the previous gallery drop-in `codex-lb-web-search.ts` when it loads.
+If either is present, the new drop-in MUST NOT register tools in that load
+and MUST give the owner one message that names the older files to remove.
 
-#### Scenario: The original Codex LB drop-in is still installed
+#### Scenario: An older drop-in is still installed
 
-- **GIVEN** the original file is still in the server's drop-in directory, even if it is off
-- **WHEN** Codex LB Web Search loads
-- **THEN** it registers no tools and reports the old file and how to remove the conflict
-- **AND** the owner can turn on Codex LB Web Search after removing the old file
+- **GIVEN** one or both older files are in the server's drop-in directory, even if they are off
+- **WHEN** OpenAI Web Search loads
+- **THEN** it registers no tools and reports every old file that must be removed
+- **AND** the owner can turn on OpenAI Web Search after removing the files

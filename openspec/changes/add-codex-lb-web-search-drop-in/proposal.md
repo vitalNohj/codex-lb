@@ -1,20 +1,21 @@
 ## Why
 
 The Pi Pocket gallery already has an extension with the generic web tool names.
-Codex LB needs a standalone source file with distinct names for the gallery,
-without breaking installs that use the original file.
+OpenAI Web Search needs a standalone source file with distinct names for the
+gallery, without breaking installs that use the original file.
 
 ## What Changes
 
-- Add Codex LB Web Search as `codex-lb-web-search.ts` with prefixed tool names.
-- Refuse to load it when the original Codex LB drop-in is still installed.
+- Publish OpenAI Web Search as `openai-web-search.ts` with prefixed tool names.
+- Refuse to load it when the original drop-in or the previous gallery drop-in
+  is still installed.
 - Keep `web-search.ts` unchanged.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `pi-pocket-web-search`: a gallery-ready Codex LB Web Search drop-in for Pi Pocket.
+- `pi-pocket-web-search`: the OpenAI Web Search drop-in for the Pi Pocket gallery.
 
 ## Impact
 

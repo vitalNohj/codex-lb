@@ -1,32 +1,34 @@
-# Codex LB Web Search for Pi Pocket
+# OpenAI Web Search for Pi Pocket
 
-Codex LB Web Search adds `codex_lb_web_search` for ranked links and
-`codex_lb_web_fetch` for readable text from a public page. You can search with a
+OpenAI Web Search adds `openai_web_search` for ranked links and
+`openai_web_fetch` for readable text from a public page. You can search with a
 configured search server or your Pi Pocket ChatGPT sign-in, regardless of which
 provider you use to chat with Pi.
 
 | File | Tools | Use |
 | --- | --- | --- |
-| [`codex-lb-web-search.ts`](codex-lb-web-search.ts) | `codex_lb_web_search`, `codex_lb_web_fetch` | Codex LB Web Search, the standalone gallery source. |
+| [`openai-web-search.ts`](openai-web-search.ts) | `openai_web_search`, `openai_web_fetch` | OpenAI Web Search, the standalone gallery source. |
 | [`web-search.ts`](web-search.ts) | `web_search`, `web_fetch` | The original drop-in, still used by existing installs and the Electron Experimental download. |
 
 ## Set up
 
 1. Use Pi Pocket 0.28.0 or later. To install manually, copy
-   `codex-lb-web-search.ts` into your Pocket extensions directory (normally
+   `openai-web-search.ts` into your Pocket extensions directory (normally
    `~/.pi-pocket/extensions/`). You do not need any other file from this folder.
-2. In Pocket, go to **Menu → Extensions → Installed** and turn on
-   **Codex LB Web Search** (`codex-lb-web-search` for manual installs).
-3. Set up one of the search sources below.
-4. Start a conversation and ask Pi to search the web. Ask it to read one of the
+2. If you are switching from an older copy, uninstall the old gallery entry
+   or remove the old file from the extensions directory. The old files are
+   `web-search.ts` from this project and `codex-lb-web-search.ts` from the
+   previous gallery entry. Leave unrelated `web-search.ts` files in place.
+3. In Pocket, go to **Menu → Extensions → Installed** and turn on
+   **OpenAI Web Search** (`openai-web-search` for manual installs).
+4. Set up one of the search sources below. If you used a search server before,
+   set its URL and API key again in the new extension's settings.
+5. Start a conversation and ask Pi to search the web. Ask it to read one of the
    links if you need more than the search snippet.
 
-If you are switching from the original drop-in, remove its `web-search.ts`
-file before turning on Codex LB Web Search. If the older file is still there
-when the new drop-in starts, Pi Pocket shows a load error to the owner and the
-new drop-in adds no tools. After you remove the older file, turn Codex LB Web
-Search off and on again. If you use a search server, set its URL and API key
-again in the new extension's settings.
+If an older copy is still installed, even if it is off, Pi Pocket shows a
+load error to the owner and OpenAI Web Search adds no tools. Remove the files
+listed in the error, then turn OpenAI Web Search off and on again.
 
 ### Search server
 
@@ -51,7 +53,7 @@ not to the search server. You do not need a separate API key for this mode.
 
 ## Read public pages
 
-`codex_lb_web_fetch` (or `web_fetch` in the original drop-in) does not send the
+`openai_web_fetch` (or `web_fetch` in the original drop-in) does not send the
 search key or use the ChatGPT sign-in. It uses Pocket's public-address checks
 on the original URL and every redirect, and does
 not run scripts or load subresources. It returns at most 20,000 characters of
@@ -67,8 +69,8 @@ ChatGPT or a search server.
 
 ```sh
 node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module nodenext \
-  --allowImportingTsExtensions web-search*.ts codex-lb-web-search*.ts
-node --test --test-concurrency=2 web-search.test.ts codex-lb-web-search.test.ts
+  --allowImportingTsExtensions web-search*.ts openai-web-search*.ts
+node --test --test-concurrency=2 web-search.test.ts openai-web-search.test.ts
 ```
 
 See the [drop-in spec](../../../openspec/changes/add-codex-lb-web-search-drop-in/specs/pi-pocket-web-search/spec.md) for the tool names and the old-copy check.
