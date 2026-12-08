@@ -55,3 +55,12 @@ test("does not block a different extension named web-search.ts", async (t) => {
     const extension = await load();
     assert.deepEqual(extension.tools?.map((tool) => tool.name), TOOL_NAMES);
 });
+
+test("does not block loading when the candidate file cannot be read", {
+    skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async (t) => {
+    const { legacyPath, load } = await fixture(t);
+    await writeFile(legacyPath, "/** An unrelated web search extension. */\n", { mode: 0 });
+    const extension = await load();
+    assert.deepEqual(extension.tools?.map((tool) => tool.name), TOOL_NAMES);
+});

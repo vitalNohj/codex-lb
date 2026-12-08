@@ -243,9 +243,9 @@ async function hasLegacyWebSearch(dataDir: string): Promise<boolean> {
         } finally {
             await file.close();
         }
-    } catch (error) {
-        if (asRecord(error)?.code === "ENOENT") return false;
-        throw new Error("Codex LB Web Search could not check web-search.ts. Make sure Pi Pocket can read that file, then try again.");
+    } catch {
+        // Without a readable header, there is no confirmed legacy match.
+        return false;
     }
 }
 

@@ -11,7 +11,7 @@ original `web-search.ts`, which MUST remain unchanged.
 
 - **WHEN** the owner turns on Codex LB Web Search and the original Codex LB drop-in is not installed
 - **THEN** only the two prefixed tool names are registered by Codex LB Web Search
-- **AND** an unrelated drop-in named `web-search.ts` does not block the load
+- **AND** an unrelated or unreadable `web-search.ts` does not block the load
 
 ### Requirement: Codex LB Web Search detects the original drop-in
 
