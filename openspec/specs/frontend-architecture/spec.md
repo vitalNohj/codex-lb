@@ -194,6 +194,16 @@ When a request log entry is associated with an account, the dashboard request-lo
 - **THEN** the `GET /api/request-logs` response includes `planType: null` or omits it
 - **AND** the dashboard recent-requests table still renders the row without failing
 
+### Requirement: Request Logs accepts and displays request kinds
+The dashboard MUST accept any string in `requestKind` and `connectionRequestKind` in a request-log row and preserve it without rewriting it. Known kinds MUST retain their literal types.
+
+#### Scenario: A page contains a web search and a future request kind
+- **GIVEN** a request-log response contains a row with `requestKind: "codex_control_alpha_search"` and a row with an unrecognized request kind and connection request kind
+- **WHEN** the dashboard parses and renders the page
+- **THEN** both rows render without a schema error
+- **AND** the web search row and its details show the localized label for “Web search”
+- **AND** the other row and its details show the unrecognized request kind verbatim
+
 ### Requirement: Request logs distinguish actual and requested service tiers
 When a request log entry includes service-tier data, the dashboard request-log API response MUST expose the billable tier, requested tier, and actual tier separately. The recent-requests UI MUST display the actual tier when available and MUST show the requested tier when it differs from the visible actual tier.
 
