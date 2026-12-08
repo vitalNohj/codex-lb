@@ -203,6 +203,19 @@ const RequestLogCostBreakdownSchema = z.object({
   totalUsd: z.number().nullable().optional().default(null),
 });
 
+const KnownRequestKindSchema = z.enum([
+  "normal",
+  "warmup",
+  "limit_warmup",
+  "prewarm",
+  "compaction",
+  "realtime_live",
+  "codex_control_alpha_search",
+]);
+const KnownConnectionRequestKindSchema = z.enum(["normal", "prewarm"]);
+// Preserve the known literal types without changing an unrecognized wire value.
+const UnknownRequestKindSchema = z.string().brand<"UnknownRequestKind">();
+
 export const RequestLogSchema = z.object({
   requestedAt: z.iso.datetime({ offset: true }),
   accountId: z.string().nullable(),
@@ -211,8 +224,8 @@ export const RequestLogSchema = z.object({
   apiKeyId: z.string().nullable().optional().default(null),
   requestId: z.string(),
   archiveRequestId: z.string().nullable().optional(),
-  requestKind: z.enum(["normal", "warmup", "limit_warmup", "prewarm", "compaction", "realtime_live"]).optional().default("normal"),
-  connectionRequestKind: z.enum(["normal", "prewarm"]).nullable().optional(),
+  requestKind: z.union([KnownRequestKindSchema, UnknownRequestKindSchema]).default("normal"),
+  connectionRequestKind: z.union([KnownConnectionRequestKindSchema, UnknownRequestKindSchema]).nullable().optional(),
   model: z.string(),
   // Alias-pool / aliased requests only: the target that actually served the
   // request. Null when the request was not aliased or the target equals the

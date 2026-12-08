@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
 import { ADMIN_PERMISSIONS, OPERATOR_PERMISSIONS } from "@/test/mocks/factories";
 import { RecentRequestsTable } from "@/features/dashboard/components/recent-requests-table";
-import type { RequestLog } from "@/features/dashboard/schemas";
+import { RequestLogSchema, type RequestLog } from "@/features/dashboard/schemas";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 
 const ISO = "2026-01-01T12:00:00+00:00";
@@ -113,6 +113,17 @@ describe("RecentRequestsTable", () => {
     if (originalIsSecureContext) {
       Object.defineProperty(window, "isSecureContext", originalIsSecureContext);
     }
+  });
+
+  it.each([
+    ["codex_control_alpha_search", "Web search"],
+    ["future_pipeline", "future_pipeline"],
+  ])("shows the label for %s in the table and details", (requestKind, label) => {
+    const request = RequestLogSchema.parse({ ...VIEW_MODE_REQUEST, requestKind });
+    render(<RecentRequestsTable {...PAGINATION_PROPS} accounts={[]} requests={[request]} />);
+
+    expect(within(screen.getByRole("table")).getByText(label)).toBeInTheDocument();
+    expect(within(openRequestDetails()).getByText(label)).toBeInTheDocument();
   });
 
   it("renders the exact simplified column set with plan inside Account", () => {

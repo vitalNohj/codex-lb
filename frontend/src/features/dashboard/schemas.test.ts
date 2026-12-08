@@ -186,6 +186,44 @@ describe("RequestLogsResponseSchema", () => {
     expect(result.success).toBe(false);
   });
 
+  it("preserves web search and unrecognized kinds on the same page", () => {
+    const row = {
+      requestedAt: ISO,
+      accountId: null,
+      model: "test-model",
+      status: "ok",
+      errorCode: null,
+      errorMessage: null,
+      tokens: null,
+      cachedInputTokens: null,
+      reasoningEffort: null,
+      costUsd: null,
+      latencyMs: null,
+    };
+    const parsed = RequestLogsResponseSchema.parse({
+      requests: [
+        { ...row, requestId: "req-search", requestKind: "codex_control_alpha_search" },
+        {
+          ...row,
+          requestId: "req-future",
+          requestKind: "future_pipeline",
+          connectionRequestKind: "future_connection",
+        },
+      ],
+      total: 2,
+      hasMore: false,
+    });
+
+    expect(parsed.requests).toMatchObject([
+      { requestId: "req-search", requestKind: "codex_control_alpha_search" },
+      {
+        requestId: "req-future",
+        requestKind: "future_pipeline",
+        connectionRequestKind: "future_connection",
+      },
+    ]);
+  });
+
   it("parses request rows including apiKeyName", () => {
     const parsed = RequestLogsResponseSchema.parse({
       requests: [

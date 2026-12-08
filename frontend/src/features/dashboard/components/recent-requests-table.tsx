@@ -180,11 +180,23 @@ const PLAN_CLASS_MAP: Record<string, string> = {
   pro: "bg-violet-500/15 text-violet-700 border-violet-500/20 hover:bg-violet-500/20 dark:text-violet-300",
 };
 
-const REQUEST_KIND_LABELS: Record<string, string> = {
-  normal: "Normal",
-  warmup: "Warmup",
-  limit_warmup: "Warmup",
-};
+function requestKindDisplay(kind: RequestLog["requestKind"], t: ReturnType<typeof useTranslation>["t"]) {
+  switch (kind) {
+    case "normal":
+      return { label: "Normal", showInTable: false };
+    case "prewarm":
+    case "compaction":
+    case "realtime_live":
+      return { label: kind, showInTable: false };
+    case "warmup":
+    case "limit_warmup":
+      return { label: "Warmup", showInTable: true };
+    case "codex_control_alpha_search":
+      return { label: t("dashboard.requests.kind.webSearch"), showInTable: true };
+    default:
+      return { label: kind, showInTable: true };
+  }
+}
 
 export type RecentRequestsTableProps = {
   requests: RequestLog[];
@@ -474,6 +486,7 @@ export function RecentRequestsTable({
           </TableHeader>
           <TableBody>
             {requests.map((request) => {
+              const kind = requestKindDisplay(request.requestKind, t);
               const time = formatTimeLong(request.requestedAt);
               const sidecarLabel = sidecarAccountLabel(request);
               const sidecarIdentity =
@@ -562,10 +575,8 @@ export function RecentRequestsTable({
                           })}
                         </div>
                       ) : null}
-                      {request.requestKind === "warmup" || request.requestKind === "limit_warmup" ? (
-                        <div className="mt-1 text-xs text-muted-foreground">
-                          {REQUEST_KIND_LABELS.warmup}
-                        </div>
+                      {kind.showInTable ? (
+                        <div className="mt-1 text-xs text-muted-foreground">{kind.label}</div>
                       ) : null}
                       {showRequestedTier ? (
                         <div className="text-[11px] text-muted-foreground">
@@ -737,7 +748,10 @@ export function RecentRequestsTable({
                 selectedRequest.requestedReasoningEffort !== selectedRequest.reasoningEffort ? (
                   <RequestDetailField label="Requested effort" value={selectedRequest.requestedReasoningEffort} mono />
                 ) : null}
-                <RequestDetailField label={t("dashboard.requestDetails.requestKind")} value={selectedRequest ? (REQUEST_KIND_LABELS[selectedRequest.requestKind] ?? selectedRequest.requestKind) : "—"} />
+                <RequestDetailField
+                  label={t("dashboard.requestDetails.requestKind")}
+                  value={selectedRequest ? requestKindDisplay(selectedRequest.requestKind, t).label : "—"}
+                />
                 <RequestDetailField label={t("dashboard.requests.columns.plan")} value={selectedRequest?.planType ? formatSlug(selectedRequest.planType) : "—"} />
                 <RequestDetailField label={t("dashboard.requestDetails.elapsed")} value={formatElapsed(selectedRequest?.latencyMs ?? null)} />
                 <RequestDetailField label="TTFT" value={formatElapsed(selectedRequest?.latencyFirstTokenMs ?? null)} />

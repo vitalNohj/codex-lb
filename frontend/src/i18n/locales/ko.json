@@ -858,6 +858,7 @@
   "dashboard.requests.emptyFilteredDescription": "현재 필터와 일치하는 request log가 없습니다.",
   "dashboard.requests.emptyFilteredTitle": "일치하는 요청이 없습니다",
   "dashboard.requests.emptyTitle": "아직 요청이 없습니다",
+  "dashboard.requests.kind.webSearch": "웹 검색",
   "dashboard.requests.requestedTier": "Requested {{tier}}",
   "dashboard.requests.reasoningTokensShort": "추론 {{count}}",
   "dashboard.requests.resizeColumn": "{{column}} 열 크기 조절",
