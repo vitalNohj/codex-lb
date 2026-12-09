@@ -498,20 +498,14 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
 let saving: Promise<unknown> = Promise.resolve();
 
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
-    // A call that is stopped while it waits for its turn is skipped when the turn comes.
-    let started = false;
-    const turn = saving.then(() => {
-        const aborted = abortError(signal);
-        if (aborted) return Promise.reject(aborted);
-        started = true;
-        return saveFree(env, prompt, now, bytes, format, context, signal);
-    });
+    // Until the write starts, the call ends at once on Stop or at the deadline, and its turn is skipped. Once the write
+    // starts, the write's own result decides, so a file that was written is always reported.
+    const state = { writing: false };
+    const turn = saving.then(() => saveFree(env, prompt, now, bytes, format, context, signal, state));
     saving = turn.catch(() => {});
-    // While it waits, the call ends at once on Stop or at the deadline. Once its save starts, the save's own result
-    // decides, so a file that was written is always reported.
     return new Promise((resolve, reject) => {
         const stop = () => {
-            if (!started) reject(abortError(signal));
+            if (!state.writing) reject(abortError(signal));
         };
         if (signal.aborted) {
             stop();
@@ -522,12 +516,18 @@ function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, forma
     });
 }
 
-async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
+async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
+    state: { writing: boolean }): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
         const path = imageFileName(prompt, now, format, attempt);
+        const before = abortError(signal);
+        if (before) throw before;
         const exists = await env.exists(path, context);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
         if (exists.value) continue;
+        const aborted = abortError(signal);
+        if (aborted) throw aborted;
+        state.writing = true;
         const written = await env.writeFile(path, bytes, context);
         if (!written.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
         return path;
