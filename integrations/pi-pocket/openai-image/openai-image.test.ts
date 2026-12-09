@@ -472,6 +472,35 @@ test("parallel calls in the same second save to different files", async (t) => {
     assert.deepEqual((await readdir(join(cwd, "images"))).sort(), ["20261209-183005-fox-2.png", "20261209-183005-fox-3.png", "20261209-183005-fox.png"]);
 });
 
+test("a call stopped while it waits for its turn to save ends at once and saves nothing", async (t) => {
+    const { call, cwd } = await fixture(t);
+    const { requests } = capture(t, () => codexImage());
+    // Hold the first save in its write until the test lets it go.
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const write = NodeExecutionEnv.prototype.writeFile;
+    let writes = 0;
+    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async function (this: NodeExecutionEnv, ...args: Parameters<typeof write>) {
+        if (++writes === 1) await held;
+        return write.apply(this, args);
+    });
+    const first = call("openai_generate_image", { prompt: "Fox" });
+    while (writes === 0) await new Promise((resolve) => setImmediate(resolve));
+
+    const stop = new AbortController();
+    const second = call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT));
+    // Let the second call get its image and queue its save behind the first.
+    while (requests.length < 2) await new Promise((resolve) => setImmediate(resolve));
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    await assert.rejects(second, { message: "The image request was stopped." });
+
+    release();
+    assert.match((await first).text, /^Saved the image to images\/20261209-183005-fox\.png /);
+    assert.equal(writes, 1);
+    assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
+});
+
 test("names files by time and prompt", () => {
     const now = new Date(NOW);
     assert.equal(imageFileName("A  Fox: in the SNOW!!", now, "png", 1), "images/20261209-183005-a-fox-in-the-snow.png");
