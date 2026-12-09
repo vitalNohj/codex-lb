@@ -12,7 +12,10 @@ server, regardless of which provider you use to chat with Pi.
 Each call makes one image. The image shows in the chat and is saved in the
 session's folder as `images/<time>-<prompt>.<png|jpg|webp>`, for example
 `images/20261209-183005-a-red-fox-in-the-snow.png`. The tool result names the
-saved file. A new file never replaces an old one.
+saved file. The extension picks a free name, and its own calls save one at a
+time, so one image never replaces another. Pi's file access has no atomic
+"create only if absent" write, so a file that another program makes at the
+same name in the same moment can still be replaced.
 
 ## Set up
 

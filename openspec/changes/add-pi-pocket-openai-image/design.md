@@ -31,9 +31,11 @@ sign-in (`models.getAuth("openai-codex")` and the `chatgpt-account-id` claim).
 - **Validation before sending.** Sizes follow codex-lb's `gpt-image-2` checks.
   Input files must be PNG, JPEG, or WebP by their bytes.
 - **Files and chat.** The original bytes are saved under `images/` in the
-  session's folder through Pi's execution environment, never over an existing
-  file. The environment has no create-if-absent write, so the extension saves
-  one image at a time and its parallel calls cannot take the same name.
+  session's folder through Pi's execution environment, under a name that was
+  free when checked. The environment has no create-if-absent write, so the
+  extension saves one image at a time and its own parallel calls cannot take
+  the same name. Another program that writes the same name between the check
+  and the write is not guarded against; an atomic write needs Pi to add one.
   Input images are checked against the 50 MB total before each read. The chat model gets a copy resized like Pi's `read` tool.
 - **Errors and secrets.** Errors use fixed English text built from error codes
   and wait times only. Upstream messages, the token, the key, and image data

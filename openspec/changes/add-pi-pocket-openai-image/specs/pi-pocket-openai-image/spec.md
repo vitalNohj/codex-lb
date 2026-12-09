@@ -5,7 +5,9 @@
 The self-contained `openai-image.ts` drop-in MUST support Pi Pocket 0.28.0 and
 later. It MUST offer `openai_generate_image` and `openai_edit_image`, make one
 `gpt-image-2` image per call, show the image in the chat, and save it in the
-session's folder under `images/` without replacing an existing file.
+session's folder under `images/` with a name that is free when it checks.
+Its own saves MUST run one at a time, so two of its calls never take the same
+name.
 
 #### Scenario: Generate an image
 

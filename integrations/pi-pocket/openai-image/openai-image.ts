@@ -493,7 +493,8 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
 }
 
 // Pi's execution environment has no create-if-absent write, so this extension's saves run one at a time: two calls
-// that end in the same second cannot both take the same free name.
+// that end in the same second cannot both take the same free name. Another program that makes the same file between
+// the check and the write is not guarded against (see the README).
 let saving: Promise<unknown> = Promise.resolve();
 
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context): Promise<string> {
