@@ -22,11 +22,13 @@ const CODEX_USER_AGENT = `codex_cli_rs/${CODEX_VERSION} (Mac OS 26.5.0; arm64) i
 // Codex LB's host models for image requests, in order (app/core/openai/host_models.py).
 const HOST_MODELS = ["gpt-5.6-luna", "gpt-5.5"];
 const IMAGE_MODEL = "gpt-image-2";
-// The instructions and mask hint that Codex LB sends (app/modules/proxy/images_service.py).
+// The instructions that Codex LB sends (app/modules/proxy/images_service.py).
 const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the image_generation tool exactly once and "
     + "return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into "
     + "the tool's prompt argument.";
-const MASK_HINT = "\n\n(The final attached image is a transparent mask: only modify the regions where the mask is non-transparent.)";
+// The mask hint follows the Images API rule that transparent areas are the ones to edit. Codex LB's hint says the
+// opposite, "non-transparent"; this drop-in keeps one rule for both paths, the one its tools describe.
+const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
 
 const TIMEOUT_MINUTES = 10;
 const MAX_INPUT_BYTES = 49_999_999;
@@ -46,6 +48,7 @@ const WEB_SCHEMES = new Set(["http:", "https:"]);
 const QUOTA_CODES = new Set(["usage_limit_reached", "insufficient_quota", "usage_not_included"]);
 const RATE_CODES = new Set(["rate_limit_exceeded", "rate_limit_error"]);
 const POLICY_CODES = new Set(["content_policy_violation", "moderation_blocked", "image_generation_user_error", "safety_violation"]);
+const INVALID_CODES = new Set(["invalid_request_error", "invalid_value", "invalid_image", "invalid_image_format", "image_too_large", "unsupported_value"]);
 
 type Quality = "low" | "medium" | "high" | "auto";
 type Background = "auto" | "opaque";
@@ -94,8 +97,10 @@ function parseWebUrl(input: string): URL | undefined {
 
 /** The OpenAI-compatible route under a base URL that ends in `/v1`, such as `https://api.openai.com/v1`. */
 function serverRoute(base: URL, route: "generations" | "edits"): URL {
-    const path = base.pathname.replace(/\/+$/, "");
-    return new URL(`${path}/images/${route}`, base);
+    // Set the path on a copy: resolving it as a reference could change the host (for example a path of `//other`).
+    const url = new URL(base.href);
+    url.pathname = `${base.pathname.replace(/\/+$/, "")}/images/${route}`;
+    return url;
 }
 
 /** The `size` rules of Codex LB's gpt-image-2 validation (app/core/openai/images.py). */
@@ -186,7 +191,7 @@ function waitText(seconds: number): string {
     return rest ? `${hours} hours ${rest} minutes` : `${hours} hours`;
 }
 
-/** Only fixed codes, and numbers for the wait. Upstream messages can reflect credentials, so they are not shown. */
+/** A code to look up in the fixed sets below. Upstream text can reflect credentials, so none of it is shown. */
 function safeCode(value: unknown): string | undefined {
     return typeof value === "string" && /^[a-z][a-z0-9_.-]{0,63}$/i.test(value) ? value : undefined;
 }
@@ -213,8 +218,26 @@ function upstreamError(error: Record<string, unknown> | undefined, retryAfter: s
         return new Error(wait === undefined ? "Image generation is rate limited. Try again later." : `Image generation is rate limited. Try again in about ${waitText(wait)}.`);
     }
     if ((code && POLICY_CODES.has(code)) || (type && POLICY_CODES.has(type))) return new Error(POLICY);
-    const detail = code ?? type;
-    return new Error(detail ? `Image generation failed (${detail}).` : "Image generation failed. Try again.");
+    if ((code && INVALID_CODES.has(code)) || (type && INVALID_CODES.has(type))) {
+        return new Error("The image service refused the request as invalid. Check the prompt, the options, and the input images.");
+    }
+    return new Error("Image generation failed. Try again.");
+}
+
+/** The next chunk of a body. A stop or time-out ends the read at once, even if the server stalls. */
+async function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal): Promise<ReadableStreamReadResult<Uint8Array>> {
+    const aborted = abortError(signal);
+    if (aborted) throw aborted;
+    const cancel = () => { reader.cancel().catch(() => {}); };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+        const chunk = await reader.read();
+        const stopped = abortError(signal);
+        if (stopped) throw stopped;
+        return chunk;
+    } finally {
+        signal.removeEventListener("abort", cancel);
+    }
 }
 
 async function readBounded(response: Response, max: number, signal: AbortSignal): Promise<Uint8Array> {
@@ -224,7 +247,7 @@ async function readBounded(response: Response, max: number, signal: AbortSignal)
     let bytes = 0;
     try {
         for (;;) {
-            const { done, value } = await reader.read();
+            const { done, value } = await readChunk(reader, signal);
             if (done) break;
             bytes += value.byteLength;
             if (bytes > max) {
@@ -248,7 +271,10 @@ async function errorBody(response: Response, signal: AbortSignal): Promise<Recor
         // Both `{ error: {...} }` (OpenAI and Codex LB) and a bare error object (ChatGPT's `detail`) occur.
         return asRecord(json?.error) ?? asRecord(json?.detail) ?? json;
     } catch {
-        await response.body?.cancel().catch(() => {});
+        // A stop or time-out while the body arrives is reported as such, not as the HTTP status.
+        const aborted = abortError(signal);
+        if (aborted) throw aborted;
+        response.body?.cancel().catch(() => {});
         return undefined;
     }
 }
@@ -276,7 +302,7 @@ async function send(url: URL | string, init: RequestInit, signal: AbortSignal, r
     }
     const code = safeCode(error?.code);
     if (code && (POLICY_CODES.has(code) || QUOTA_CODES.has(code) || RATE_CODES.has(code))) throw upstreamError(error, null);
-    throw new Error(`The image endpoint returned HTTP ${response.status}.`);
+    throw new Error(`The image endpoint returned HTTP ${Number(response.status)}.`);
 }
 
 // ChatGPT sign-in: one Responses request with the forced image_generation tool, as Codex LB sends it.
@@ -324,7 +350,7 @@ async function* sseEvents(response: Response, signal: AbortSignal): AsyncGenerat
         for (;;) {
             let chunk: ReadableStreamReadResult<Uint8Array>;
             try {
-                chunk = await reader.read();
+                chunk = await readChunk(reader, signal);
             } catch {
                 throw abortError(signal) ?? new Error("The image response ended early. Try again.");
             }
@@ -442,14 +468,19 @@ async function serverImage(url: URL, key: Secret, body: FormData | string, signa
 
 type Env = NonNullable<ToolExecutionApi["env"]>;
 
-async function readImage(env: Env, path: string, context: Context, signal: AbortSignal, text: Host["text"]): Promise<InputImage> {
+const TOO_LARGE = "The input images are larger than 50 MB together.";
+
+/** Reads one input image if it fits in `budget`, the bytes that the call's input images may still use. */
+async function readImage(env: Env, path: string, budget: number, context: Context, signal: AbortSignal, text: Host["text"]): Promise<InputImage> {
     const shown = text.quoted(path, 300);
     const info = await env.fileInfo(path, context);
     if (!info.ok) throw abortError(signal) ?? new Error(`Could not read the image ${shown}.`);
     if (info.value.kind !== "file") throw new Error(`${shown} is not a file.`);
-    if (info.value.size > MAX_INPUT_BYTES) throw new Error(`The image ${shown} is larger than 50 MB.`);
+    if (info.value.size > budget) throw new Error(TOO_LARGE);
     const read = await env.readBinaryFile(path, context);
     if (!read.ok) throw abortError(signal) ?? new Error(`Could not read the image ${shown}.`);
+    // The file can grow between the two calls.
+    if (read.value.byteLength > budget) throw new Error(TOO_LARGE);
     const format = imageType(read.value);
     if (!format) throw new Error(`${shown} is not a PNG, JPEG, or WebP image.`);
     return { bytes: read.value, mimeType: MIME[format], name: `${basename(path).replace(/[^\w.-]/g, "_") || "image"}` };
@@ -461,11 +492,22 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
     return `images/${stamp}-${slug}${attempt > 1 ? `-${attempt}` : ""}.${format === "jpeg" ? "jpg" : format}`;
 }
 
-async function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context): Promise<string> {
+// Pi's execution environment has no create-if-absent write, so this extension's saves run one at a time: two calls
+// that end in the same second cannot both take the same free name.
+let saving: Promise<unknown> = Promise.resolve();
+
+function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context): Promise<string> {
+    const saved = saving.then(() => saveFree(env, prompt, now, bytes, format, context));
+    saving = saved.catch(() => {});
+    return saved;
+}
+
+async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
         const path = imageFileName(prompt, now, format, attempt);
         const exists = await env.exists(path, context);
-        if (exists.ok && exists.value) continue;
+        if (!exists.ok) throw new Error("Could not save the image in the session's folder.");
+        if (exists.value) continue;
         const written = await env.writeFile(path, bytes, context);
         if (!written.ok) throw new Error("Could not save the image in the session's folder.");
         return path;
@@ -551,11 +593,16 @@ export default async function createOpenAiImage(host: Host, web: Web) {
         const callContext = withAbortSignal(AbortSignal.timeout(TIMEOUT_MINUTES * 60_000), context);
         const signal = callContext.abortSignal!;
 
+        // Check the size of the input images before each read, so a large edit fails before it fills the memory.
+        let budget = MAX_INPUT_BYTES;
+        const readInput = async (path: string) => {
+            const image = await readImage(env, path, budget, callContext, signal, host.text);
+            budget -= image.bytes.byteLength;
+            return image;
+        };
         const images: InputImage[] = [];
-        for (const path of args.images ?? []) images.push(await readImage(env, path, callContext, signal, host.text));
-        const mask = args.mask === undefined ? undefined : await readImage(env, args.mask, callContext, signal, host.text);
-        const total = [...images, ...(mask ? [mask] : [])].reduce((sum, image) => sum + image.bytes.byteLength, 0);
-        if (total > MAX_INPUT_BYTES) throw new Error("The input images are larger than 50 MB together.");
+        for (const path of args.images ?? []) images.push(await readInput(path));
+        const mask = args.mask === undefined ? undefined : await readInput(args.mask);
 
         const configuredUrl = nonblank(web.setting("serverUrl"));
         const key = nonblank(web.setting("apiKey"));

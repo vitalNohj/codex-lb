@@ -22,7 +22,7 @@ const TOKEN = `test-header.${CLAIM}.test-signature`;
 const LOGIN = { source: "OAuth", auth: { apiKey: TOKEN } };
 const NOW = Date.UTC(2026, 11, 9, 18, 30, 5);
 const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the image_generation tool exactly once and return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into the tool's prompt argument.";
-const MASK_HINT = "\n\n(The final attached image is a transparent mask: only modify the regions where the mask is non-transparent.)";
+const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
 
 function crc32(bytes: Buffer): number {
     let crc = ~0;
@@ -338,7 +338,8 @@ test("maps HTTP errors to plain English without showing the response text", asyn
         [json(429, { detail: { code: "rate_limit_exceeded", message: TOKEN } }, { "retry-after": "30" }), /^Image generation is rate limited\. Try again in about 30 seconds\.$/],
         [json(429, { error: { message: TOKEN } }), /^Image generation is rate limited\. Try again later\.$/],
         [json(400, { error: { code: "content_policy_violation", message: TOKEN } }), /^OpenAI refused this image request under its content policy/],
-        [json(400, { error: { code: "invalid_value", message: TOKEN } }), /^Image generation failed \(invalid_value\)\.$/],
+        [json(400, { error: { code: "invalid_value", message: TOKEN } }), /^The image service refused the request as invalid\./],
+        [json(400, { error: { code: "sk_reflected_key_value", type: "sk_reflected_key_value" } }), /^Image generation failed\. Try again\.$/],
         [() => new Response(TOKEN, { status: 504 }), /^Image generation timed out after 10 minutes/],
         [() => new Response(TOKEN, { status: 500 }), /^The image endpoint returned HTTP 500\.$/],
     ] as const;
@@ -355,7 +356,7 @@ test("reports failures inside the ChatGPT stream", async (t) => {
     const cases = [
         [[{ type: "response.output_item.done", item: { type: "image_generation_call", status: "failed", error: { code: "moderation_blocked", message: TOKEN } } }], /content policy/],
         [[{ type: "response.failed", response: { error: { code: "usage_limit_reached", message: TOKEN, resets_at: Math.floor(Date.now() / 1000) + 7200 } } }], /used up\. It resets in about 2 hours\.$/],
-        [[{ type: "error", error: { code: "server_error", message: TOKEN } }], /^Image generation failed \(server_error\)\.$/],
+        [[{ type: "error", error: { code: "server_error", message: TOKEN } }], /^Image generation failed\. Try again\.$/],
         [[{ type: "response.incomplete", response: {} }], /stopped before the image was made/],
         [[{ type: "response.completed", response: {} }], /returned no image/],
         [[{ type: "response.output_item.done", item: { type: "image_generation_call", status: "completed", result: Buffer.from(`not an image ${TOKEN}`).toString("base64") } }, { type: "response.completed", response: {} }], /not a PNG, JPEG, or WebP/],
@@ -378,7 +379,10 @@ test("reports server errors and refused keys without falling back to ChatGPT", a
     await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "The image server returned no image." });
     reply = () => new Response(`<html>${SERVER_KEY}</html>`);
     await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "The image server did not return valid JSON." });
-    assert.equal(fetch.mock.callCount(), 4);
+    // An error code that only looks like a code (here the key itself) is never shown.
+    reply = () => Response.json({ error: { code: SERVER_KEY, type: SERVER_KEY } }, { status: 400 });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "Image generation failed. Try again." });
+    assert.equal(fetch.mock.callCount(), 5);
     assert.deepEqual(authCalls, []);
 });
 
@@ -403,6 +407,19 @@ test("stops when the tool call is stopped, and times out after the limit", async
     });
     abort = () => timer.abort(new DOMException("timed out", "TimeoutError"));
     await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: /^Image generation timed out after 10 minutes\./ });
+    t.mock.restoreAll();
+
+    // A stop while the body of an error arrives is a stop, not the error.
+    const late = new AbortController();
+    capture(t, () => new Response(new ReadableStream({
+        start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"error":'));
+            setImmediate(() => late.abort());
+        },
+    }), { status: 429 }));
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(late.signal, BACKGROUND_CONTEXT)), {
+        message: "The image request was stopped.",
+    });
     await assert.rejects(readdir(join(cwd, "images")), { code: "ENOENT" });
 });
 
@@ -421,6 +438,38 @@ test("never puts the token, the key, or image data in the text", async (t) => {
     const fromServer = await server.call("openai_generate_image", { prompt: "Fox" });
     assert.equal(JSON.stringify(fromServer.output).includes(SERVER_KEY), false);
     assert.equal(fromServer.text.includes(RESULT_B64.slice(0, 40)), false);
+});
+
+test("keeps the configured host when it adds the route", async (t) => {
+    const { call } = await fixture(t, { serverUrl: "https://images.example//other.example/v1", apiKey: SERVER_KEY });
+    const { requests } = capture(t, () => Response.json({ data: [{ b64_json: RESULT_B64 }] }));
+    await call("openai_generate_image", { prompt: "Fox" });
+    const url = new URL(requests[0].url);
+    assert.equal(url.host, "images.example");
+    assert.equal(url.pathname, "//other.example/v1/images/generations");
+});
+
+test("stops reading input images when they pass 50 MB together", async (t) => {
+    const { call, cwd } = await fixture(t);
+    const { fetch } = capture(t, () => assert.fail("must not send a request"));
+    const big = Buffer.concat([png(), Buffer.alloc(30_000_000)]);
+    await writeFile(join(cwd, "a.png"), big);
+    await writeFile(join(cwd, "b.png"), big);
+    const reads = t.mock.method(NodeExecutionEnv.prototype, "readBinaryFile");
+    await assert.rejects(call("openai_edit_image", { prompt: "Merge", images: ["a.png", "b.png", "b.png"] }), {
+        message: "The input images are larger than 50 MB together.",
+    });
+    assert.equal(reads.mock.callCount(), 1);
+    assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("parallel calls in the same second save to different files", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    const results = await Promise.all([1, 2, 3].map(() => call("openai_generate_image", { prompt: "Fox" })));
+    const paths = results.map((result) => /^Saved the image to (\S+) /.exec(result.text)?.[1]);
+    assert.equal(new Set(paths).size, 3);
+    assert.deepEqual((await readdir(join(cwd, "images"))).sort(), ["20261209-183005-fox-2.png", "20261209-183005-fox-3.png", "20261209-183005-fox.png"]);
 });
 
 test("names files by time and prompt", () => {
