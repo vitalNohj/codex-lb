@@ -497,6 +497,19 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
 // the check and the write is not guarded against (see the README).
 let saving: Promise<unknown> = Promise.resolve();
 
+/** `work`, or the stop or time-out error as soon as `signal` fires. The work itself goes on unwatched. */
+function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise((resolve, reject) => {
+        const stop = () => reject(abortError(signal));
+        if (signal.aborted) {
+            stop();
+            return;
+        }
+        signal.addEventListener("abort", stop, { once: true });
+        work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
+}
+
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
     // Until the write starts, the call ends at once on Stop or at the deadline, and its turn is skipped. Once the write
     // starts, the write's own result decides, so a file that was written is always reported.
@@ -507,11 +520,8 @@ function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, forma
         const stop = () => {
             if (!state.writing) reject(abortError(signal));
         };
-        if (signal.aborted) {
-            stop();
-            return;
-        }
-        signal.addEventListener("abort", stop, { once: true });
+        if (signal.aborted) stop();
+        else signal.addEventListener("abort", stop, { once: true });
         turn.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
     });
 }
@@ -520,16 +530,18 @@ async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, 
     state: { writing: boolean }): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
         const path = imageFileName(prompt, now, format, attempt);
-        const before = abortError(signal);
-        if (before) throw before;
-        const exists = await env.exists(path, context);
+        // A stop during this read-only check frees the queue at once for the next save.
+        const exists = await untilStopped(env.exists(path, context), signal);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
         if (exists.value) continue;
         const aborted = abortError(signal);
         if (aborted) throw aborted;
         state.writing = true;
+        // From here the write decides: it is a stop only if the write itself says so.
         const written = await env.writeFile(path, bytes, context);
-        if (!written.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
+        if (!written.ok) {
+            throw written.error.code === "aborted" ? abortError(signal) ?? new Error(STOPPED) : new Error("Could not save the image in the session's folder.");
+        }
         return path;
     }
     throw new Error("Could not find a free file name in the images folder.");

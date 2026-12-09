@@ -548,6 +548,43 @@ test("a Stop while the save checks a name ends the call and writes nothing", asy
     await assert.rejects(readdir(join(cwd, "images")), { code: "ENOENT" });
 });
 
+test("a write that fails for another reason after a Stop reports the save error", async (t) => {
+    const { call } = await fixture(t);
+    capture(t, () => codexImage());
+    const stop = new AbortController();
+    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async () => {
+        stop.abort();
+        return { ok: false, error: { code: "unknown", message: "disk full" } };
+    });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT)), {
+        message: "Could not save the image in the session's folder.",
+    });
+});
+
+test("a stopped name check lets the next save go at once", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const exists = NodeExecutionEnv.prototype.exists;
+    let probes = 0;
+    t.mock.method(NodeExecutionEnv.prototype, "exists", async function (this: NodeExecutionEnv, ...args: Parameters<typeof exists>) {
+        if (++probes === 1) await held;
+        return exists.apply(this, args);
+    });
+    const stop = new AbortController();
+    const first = call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT));
+    while (probes === 0) await new Promise((resolve) => setImmediate(resolve));
+    stop.abort();
+    await assert.rejects(first, { message: "The image request was stopped." });
+    // The first check still hangs, but the second call saves.
+    const second = await call("openai_generate_image", { prompt: "Fox" });
+    assert.match(second.text, /^Saved the image to images\/20261209-183005-fox\.png /);
+    release();
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
+});
+
 test("names files by time and prompt", () => {
     const now = new Date(NOW);
     assert.equal(imageFileName("A  Fox: in the SNOW!!", now, "png", 1), "images/20261209-183005-a-fox-in-the-snow.png");
