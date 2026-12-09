@@ -499,14 +499,20 @@ let saving: Promise<unknown> = Promise.resolve();
 
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
     // A call that is stopped while it waits for its turn is skipped when the turn comes.
+    let started = false;
     const turn = saving.then(() => {
         const aborted = abortError(signal);
-        return aborted ? Promise.reject(aborted) : saveFree(env, prompt, now, bytes, format, context, signal);
+        if (aborted) return Promise.reject(aborted);
+        started = true;
+        return saveFree(env, prompt, now, bytes, format, context, signal);
     });
     saving = turn.catch(() => {});
-    // The call itself ends at once on Stop or at the deadline, without waiting for the saves before it.
+    // While it waits, the call ends at once on Stop or at the deadline. Once its save starts, the save's own result
+    // decides, so a file that was written is always reported.
     return new Promise((resolve, reject) => {
-        const stop = () => reject(abortError(signal));
+        const stop = () => {
+            if (!started) reject(abortError(signal));
+        };
         if (signal.aborted) {
             stop();
             return;
