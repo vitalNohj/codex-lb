@@ -495,8 +495,12 @@ test("a call stopped while it waits for its turn to save ends at once and saves 
     stop.abort();
     await assert.rejects(second, { message: "The image request was stopped." });
 
+    // When its turn comes, the stopped call does not even check a name.
+    const probes = t.mock.method(NodeExecutionEnv.prototype, "exists");
     release();
     assert.match((await first).text, /^Saved the image to images\/20261209-183005-fox\.png /);
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(probes.mock.callCount(), 0);
     assert.equal(writes, 1);
     assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
 });

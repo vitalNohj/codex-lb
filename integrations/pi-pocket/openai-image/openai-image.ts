@@ -530,7 +530,9 @@ async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, 
     state: { writing: boolean }): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
         const path = imageFileName(prompt, now, format, attempt);
-        // A stop during this read-only check frees the queue at once for the next save.
+        // A stopped call does no file work at all, and a stop during this read-only check frees the queue at once.
+        const stopped = abortError(signal);
+        if (stopped) throw stopped;
         const exists = await untilStopped(env.exists(path, context), signal);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
         if (exists.value) continue;
