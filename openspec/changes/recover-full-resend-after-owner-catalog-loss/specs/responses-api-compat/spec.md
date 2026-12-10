@@ -11,6 +11,13 @@ When local HTTP bridge creation finds that a paused, deactivated or reauthentica
 - **WHEN** another account is eligible under the same routing policy
 - **THEN** the bridge submits the validated projection once on that account and records the move
 
+#### Scenario: A peer loses exact catalog eligibility before the first send
+
+- **GIVEN** the bridge selected a peer for a verified account-neutral resend
+- **WHEN** the local catalog guard refuses the first send and cleanup leaves no durable operation or recovery attempt
+- **THEN** the bridge excludes that peer and selects again under the same key, routing scope, model, tier and deadline
+- **AND** it sends nothing to the refused peer and never replays a send that has started
+
 #### Scenario: An immovable turn or empty pool does not dispatch
 
 - **GIVEN** the previous owner's catalog was removed when it became inactive

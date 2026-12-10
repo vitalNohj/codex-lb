@@ -3490,11 +3490,16 @@ def _http_bridge_peer_has_required_catalog(request_state: _WebSocketRequestState
     )
 
 
+class _HTTPBridgePeerCatalogChangedError(ProxyResponseError):
+    def __init__(self, account_id: str) -> None:
+        error = _http_bridge_previous_response_owner_unavailable_error()
+        super().__init__(error.status_code, error.payload, local_pre_dispatch_refusal=True)
+        self.account_id = account_id
+
+
 def _require_http_bridge_cataloged_peer(request_state: _WebSocketRequestState, account_id: str) -> None:
     if not _http_bridge_peer_has_required_catalog(request_state, account_id):
-        error = _http_bridge_previous_response_owner_unavailable_error()
-        error.local_pre_dispatch_refusal = True
-        raise error
+        raise _HTTPBridgePeerCatalogChangedError(account_id)
 
 
 def _http_bridge_owner_capacity_limited_error(selection: Any) -> ProxyResponseError | None:

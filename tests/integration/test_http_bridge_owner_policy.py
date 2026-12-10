@@ -463,12 +463,12 @@ async def test_smart_session_inactive_owner_fork_requires_peer_tier_catalog(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("withdraw_at", ["connect", "forced-refresh", "initial-refresh"])
+@pytest.mark.parametrize("withdraw_at", ["connect", "forced-refresh", "initial-refresh", "connect-reselect"])
 async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission(
     async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch, withdraw_at: str
 ) -> None:
     replacement = None
-    if withdraw_at == "initial-refresh":
+    if withdraw_at in {"initial-refresh", "connect-reselect"}:
         replacement = await _import_account(async_client, "synthetic-c", "c@example.invalid", plan_type="pro")
         updated = await async_client.patch(
             f"/api/api-keys/{scenario.key_id}",
@@ -478,6 +478,7 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
     await scenario.set_owner_status(AccountStatus.PAUSED)
     await scenario.publish_catalog(exclude="inactive")
     peer_header = (await _get_account(scenario.peer)).chatgpt_account_id
+    refused_upstream = _FakeBridgeUpstreamWebSocket("resp_catalog_refused")
     upstream = _FakeBridgeUpstreamWebSocket("resp_catalog_test")
     attempts: list[str] = []
 
@@ -504,9 +505,10 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
 
     async def connect(headers, access_token, account_id_header, **kwargs):
         attempts.append(account_id_header)
-        if withdraw_at == "connect":
+        if withdraw_at in {"connect", "connect-reselect"} and len(attempts) == 1:
             await withdraw_tier()
-        elif withdraw_at == "forced-refresh" and len(attempts) == 1:
+            return refused_upstream
+        if withdraw_at == "forced-refresh" and len(attempts) == 1:
             raise ProxyResponseError(401, openai_error("invalid_api_key", "Synthetic upstream credential expiry"))
         return upstream
 
@@ -515,10 +517,20 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
     response = await async_client.post(
         "/v1/responses", headers=scenario.headers, json={**_REQUEST, "input": scenario.full_resend()}
     )
+    assert not refused_upstream.sent_text
+    if withdraw_at in {"connect", "connect-reselect"}:
+        assert refused_upstream.closed
     if replacement is not None:
-        assert attempts == [(await _get_account(replacement)).chatgpt_account_id]
-        assert len(upstream.sent_text) == 1
         assert response.status_code == 200, response.text
+        replacement_header = (await _get_account(replacement)).chatgpt_account_id
+        assert attempts == (
+            [peer_header, replacement_header] if withdraw_at == "connect-reselect" else [replacement_header]
+        )
+        (sent_text,) = upstream.sent_text
+        sent = json.loads(sent_text)
+        assert "previous_response_id" not in sent
+        assert sent["input"] == scenario.full_resend()
+        assert sent["model"] == _MODEL and sent["service_tier"] == "priority"
     else:
         assert attempts == [peer_header]
         assert not upstream.sent_text
@@ -531,6 +543,11 @@ async def test_smart_session_inactive_owner_fork_checks_catalog_until_submission
 async def test_smart_session_inactive_owner_fork_does_not_resubmit(
     async_client: AsyncClient, scenario: Scenario, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    backup = await _import_account(async_client, "synthetic-c", "c@example.invalid", plan_type="pro")
+    updated = await async_client.patch(
+        f"/api/api-keys/{scenario.key_id}", json={"assignedAccountIds": [scenario.owner, scenario.peer, backup]}
+    )
+    assert updated.status_code == 200, updated.text
     await scenario.set_owner_status(AccountStatus.PAUSED)
     await scenario.publish_catalog(exclude="inactive")
     upstream = (
@@ -543,7 +560,16 @@ async def test_smart_session_inactive_owner_fork_does_not_resubmit(
 
     async def connect(headers, access_token, account_id_header, **kwargs):
         attempts.append(account_id_header)
-        assert attempts == [peer_header], "the peer must receive only one connection attempt"
+        assert attempts == [peer_header], "neither the peer nor the backup may receive a second attempt"
+        # Make the backup eligible before the submit outcome becomes accepted
+        # or ambiguous, without making the first peer selection nondeterministic.
+        model = _make_upstream_model(_MODEL, raw={"service_tiers": [{"id": "priority", "name": "Priority"}]})
+        await get_model_registry().update(
+            {"pro": [model]},
+            per_account_results={scenario.peer: ("pro", [model]), backup: ("pro", [model])},
+            active_account_plans={scenario.peer: "pro", backup: "pro"},
+        )
+        scenario.cache.invalidate(propagate=False)
         return upstream
 
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
