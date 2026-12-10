@@ -102,6 +102,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_payload_looks_like_full_resend,
     _http_bridge_payload_without_previous_response_id,
     _http_bridge_previous_response_error_envelope,
+    _http_bridge_previous_response_owner_unavailable_error,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
     _http_bridge_request_stage,
@@ -114,6 +115,8 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_rollover_after_context_overflow,
     _http_bridge_turn_state_anchor_for_owner_failure,
     _HTTPBridgeEmptyOwnerPoolError,
+    _HTTPBridgeInactiveOwnerCatalogError,
+    _HTTPBridgePeerCatalogChangedError,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
     _make_http_bridge_session_header_fallback_key,
@@ -2532,6 +2535,7 @@ class _HTTPBridgeStreamingMixin:
             )
             switch_to_account_neutral_replay()
 
+        inactive_owner_catalog_fork = False
         if required_continuity_owner_missing:
             owner_unavailable = ProxyResponseError(
                 502,
@@ -2556,60 +2560,68 @@ class _HTTPBridgeStreamingMixin:
                 record_account_neutral_replay_rejection(replay_rejection)
             raise owner_unavailable
 
+        async def acquire_bridge_session() -> _HTTPBridgeSession | _HTTPBridgeOwnerForward:
+            return await self._get_or_create_http_bridge_session(
+                bridge_session_key,
+                headers=dict(session_creation_headers),
+                affinity=affinity,
+                api_key=api_key,
+                request_model=effective_payload.model,
+                request_service_tier=request_state.requested_service_tier,
+                idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
+                    affinity=affinity,
+                    idle_ttl_seconds=idle_ttl_seconds,
+                    codex_idle_ttl_seconds=codex_idle_ttl_seconds,
+                    prompt_cache_idle_ttl_seconds=prompt_cache_idle_ttl_seconds,
+                ),
+                max_sessions=max_sessions,
+                previous_response_id=request_state.previous_response_id,
+                gateway_safe_mode=runtime_config.gateway_safe_mode,
+                allow_forward_to_owner=(
+                    not fresh_replay_excluded_account_ids
+                    and not force_local_recovery_creation
+                    and not affinity.abandon_unavailable_legacy_owner
+                ),
+                # A single-instance restart can leave an anchored durable
+                # row owned by the previous process epoch. Once the old
+                # owner is proven dead, let the initial continuation
+                # rebind locally; clustered deployments still route or
+                # fail closed through the normal owner path.
+                allow_previous_response_recovery_rebind=(
+                    request_state.previous_response_id is not None
+                    and dead_owner_anchor
+                    and not _http_bridge_requires_cluster_registration(settings)
+                ),
+                forwarded_request=forwarded_request,
+                forwarded_original_request_unanchored=original_request_unanchored,
+                forwarded_affinity_kind=forwarded_affinity_kind,
+                forwarded_affinity_key=forwarded_affinity_key,
+                durable_lookup=durable_lookup,
+                request_stage=request_state.request_stage,
+                preferred_account_id=request_state.preferred_account_id,
+                preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
+                fallback_on_preferred_account_unavailable=not file_required_preferred_account,
+                request_usage_budget=request_state.request_usage_budget,
+                request_deadline=request_deadline,
+                session_header_fallback_key=session_header_fallback_key,
+                exclude_account_ids=fresh_replay_excluded_account_ids or None,
+                short_window_reroute_safe=lambda: (
+                    dashboard_settings.routing_strategy != "single_account"
+                    and _http_bridge_payload_is_account_neutral_fresh_replay(effective_payload)
+                ),
+                deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
+                defer_account_health_writes=request_state.api_key_reservation is not None,
+                require_cataloged_peer=inactive_owner_catalog_fork,
+            )
+
         while True:
             try:
-                session_or_forward = await self._get_or_create_http_bridge_session(
-                    bridge_session_key,
-                    headers=dict(session_creation_headers),
-                    affinity=affinity,
-                    api_key=api_key,
-                    request_model=effective_payload.model,
-                    request_service_tier=request_state.requested_service_tier,
-                    idle_ttl_seconds=_effective_http_bridge_idle_ttl_seconds(
-                        affinity=affinity,
-                        idle_ttl_seconds=idle_ttl_seconds,
-                        codex_idle_ttl_seconds=codex_idle_ttl_seconds,
-                        prompt_cache_idle_ttl_seconds=prompt_cache_idle_ttl_seconds,
-                    ),
-                    max_sessions=max_sessions,
-                    previous_response_id=request_state.previous_response_id,
-                    gateway_safe_mode=runtime_config.gateway_safe_mode,
-                    allow_forward_to_owner=(
-                        not fresh_replay_excluded_account_ids
-                        and not force_local_recovery_creation
-                        and not affinity.abandon_unavailable_legacy_owner
-                    ),
-                    # A single-instance restart can leave an anchored durable
-                    # row owned by the previous process epoch. Once the old
-                    # owner is proven dead, let the initial continuation
-                    # rebind locally; clustered deployments still route or
-                    # fail closed through the normal owner path.
-                    allow_previous_response_recovery_rebind=(
-                        request_state.previous_response_id is not None
-                        and dead_owner_anchor
-                        and not _http_bridge_requires_cluster_registration(settings)
-                    ),
-                    forwarded_request=forwarded_request,
-                    forwarded_original_request_unanchored=original_request_unanchored,
-                    forwarded_affinity_kind=forwarded_affinity_kind,
-                    forwarded_affinity_key=forwarded_affinity_key,
-                    durable_lookup=durable_lookup,
-                    request_stage=request_state.request_stage,
-                    preferred_account_id=request_state.preferred_account_id,
-                    preferred_account_has_continuity_provenance=preferred_account_has_continuity_provenance,
-                    fallback_on_preferred_account_unavailable=not file_required_preferred_account,
-                    request_usage_budget=request_state.request_usage_budget,
-                    request_deadline=request_deadline,
-                    session_header_fallback_key=session_header_fallback_key,
-                    exclude_account_ids=fresh_replay_excluded_account_ids or None,
-                    short_window_reroute_safe=lambda: (
-                        dashboard_settings.routing_strategy != "single_account"
-                        and _http_bridge_payload_is_account_neutral_fresh_replay(effective_payload)
-                    ),
-                    deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
-                    defer_account_health_writes=request_state.api_key_reservation is not None,
-                )
+                session_or_forward = await acquire_bridge_session()
             except ProxyResponseError as exc:
+                if inactive_owner_catalog_fork:
+                    # Raw HTTP fallback cannot enforce the peer's exact catalog.
+                    setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                    raise
                 # Session creation failed before the turn was submitted
                 # upstream; record that provenance so the outer wrapper knows
                 # a raw-HTTP replay cannot dispatch the turn twice.
@@ -2626,6 +2638,29 @@ class _HTTPBridgeStreamingMixin:
                     # No peer can serve this scope. Leave the durable owner
                     # intact instead of retiring it only to retry an empty pool.
                     raise
+                if isinstance(exc, _HTTPBridgeInactiveOwnerCatalogError):
+                    if forwarded_request:
+                        # Do not serialize this proof as an ordinary 502,
+                        # which the originating replica may use for recovery.
+                        raise
+                    if (
+                        exc.pool_empty
+                        or request_state.previous_response_id is not None
+                        or durable_lookup is None
+                        or durable_lookup.account_id != request_state.preferred_account_id
+                        or durable_lookup.latest_pending_tool_calls
+                        or durable_full_resend_fresh_bridge_proof is None
+                        or not durable_full_resend_fresh_bridge_proof.matches(payload, durable_lookup)
+                        or not durable_full_resend_allows_account_neutral_replay()
+                    ):
+                        raise _http_bridge_previous_response_owner_unavailable_error() from exc
+                    switch_to_account_neutral_replay(event="inactive_owner_catalog_fresh_resend")
+                    # A route change here precedes the first submit. Do not let
+                    # the fresh unanchored body enter the stream replay path.
+                    request_state.require_cataloged_peer = True
+                    request_state.forbid_request_replay = True
+                    inactive_owner_catalog_fork = True
+                    continue
                 if switch_model_transition_to_account_neutral_fork(exc):
                     continue
                 if not owner_unavailable_allows_account_neutral_replay(exc):
@@ -2701,6 +2736,14 @@ class _HTTPBridgeStreamingMixin:
                 switch_to_account_neutral_replay()
                 continue
             break
+        if inactive_owner_catalog_fork and isinstance(session_or_forward, _HTTPBridgeSession):
+            _log_http_bridge_event(
+                "inactive_owner_catalog_rebound",
+                session_or_forward.key,
+                account_id=session_or_forward.account.id,
+                model=effective_payload.model,
+                detail="outcome=eligible_peer_selected",
+            )
         if isinstance(session_or_forward, _HTTPBridgeOwnerForward):
             await _current_origin_legacy_owner_anchor_lookup(
                 durable_bridge=self._durable_bridge,
@@ -3475,20 +3518,25 @@ class _HTTPBridgeStreamingMixin:
                 initial_handoff_session,
                 request_scope_id=initial_handoff_scope_id,
             )
-        session_events: AsyncGenerator[str, None] = self._stream_http_bridge_session_events(
-            session,
-            request_state=request_state,
-            text_data=text_data,
-            queue_limit=queue_limit,
-            propagate_http_errors=propagate_http_errors,
-            downstream_turn_state=downstream_turn_state,
-            request_deadline=request_deadline,
-        )
+
+        def stream_selected_session() -> AsyncGenerator[str, None]:
+            return self._stream_http_bridge_session_events(
+                session,
+                request_state=request_state,
+                text_data=text_data,
+                queue_limit=queue_limit,
+                propagate_http_errors=propagate_http_errors,
+                downstream_turn_state=downstream_turn_state,
+                request_deadline=request_deadline,
+            )
+
+        session_events = stream_selected_session()
         request_state.file_required_preferred_account = file_required_preferred_account
         request_state.bridge_soft_capacity_reroute_allowed = (
             bridge_session_key.strength == "soft"
             and request_state.previous_response_id is None
             and not file_required_preferred_account
+            and not request_state.forbid_request_replay
         )
         try:
             yielded_any = False
@@ -3609,9 +3657,54 @@ class _HTTPBridgeStreamingMixin:
                     recovery_session.key,
                 )
 
-            async for event_block in session_events:
-                yield event_block
-                yielded_any = True
+            while True:
+                try:
+                    async for event_block in session_events:
+                        yield event_block
+                        yielded_any = True
+                    break
+                except _HTTPBridgePeerCatalogChangedError as exc:
+                    # Only the guard before the first socket write raises this
+                    # refusal. Submit cleanup must also have removed any
+                    # durable operation before a different lane can be used.
+                    if (
+                        not inactive_owner_catalog_fork
+                        or yielded_any
+                        or request_state.previous_response_id is not None
+                        or request_state.operation_id is not None
+                        or request_state.operation_registered
+                        or request_state.operation_dispatched
+                        or request_state.recovery_attempt_dispatched
+                        or request_state.recovery_attempt_fingerprint is not None
+                        or request_state.response_id is not None
+                        or request_state.response_event_count
+                        or clock.monotonic() >= request_deadline
+                        or exc.account_id in fresh_replay_excluded_account_ids
+                    ):
+                        raise
+                    fresh_replay_excluded_account_ids.add(exc.account_id)
+                    request_state.excluded_account_ids.add(exc.account_id)
+                    if initial_handoff_scope_id is not None:
+                        _release_http_bridge_unanchored_handoff(
+                            initial_handoff_session, request_scope_id=initial_handoff_scope_id
+                        )
+                    replay_kind, replay_key = make_http_bridge_account_neutral_replay_key(uuid4().hex)
+                    bridge_session_key = _HTTPBridgeSessionKey(replay_kind, replay_key, bridge_session_key.api_key_id)
+                    durable_lookup = None
+                    replacement = await acquire_bridge_session()
+                    if not isinstance(replacement, _HTTPBridgeSession):
+                        raise _http_bridge_previous_response_owner_unavailable_error() from exc
+                    session = initial_handoff_session = replacement
+                    if initial_handoff_scope_id is not None:
+                        _reserve_http_bridge_unanchored_handoff(session, request_scope_id=initial_handoff_scope_id)
+                    _log_http_bridge_event(
+                        "inactive_owner_catalog_peer_reselected",
+                        session.key,
+                        account_id=session.account.id,
+                        model=effective_payload.model,
+                        detail="reason=peer_catalog_changed_before_dispatch",
+                    )
+                    session_events = stream_selected_session()
         except ProxyResponseError as exc:
             if yielded_any:
                 yield _partial_output_proxy_error_event_block(
@@ -3623,6 +3716,11 @@ class _HTTPBridgeStreamingMixin:
                     default_message="Upstream error",
                 )
                 return
+            if request_state.forbid_request_replay:
+                # Do not route a forked resend through context rollover or
+                # raw HTTP fallback after handing it to the bridge.
+                setattr(exc, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, False)
+                raise
             async with session.pending_lock:
                 request_was_enqueued = request_state in session.pending_requests
             if _http_bridge_can_replace_retired_gate_session(

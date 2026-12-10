@@ -1018,7 +1018,7 @@ def _websocket_precreated_retry_error_code(
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
 ) -> str | None:
-    if request_state is None:
+    if request_state is None or request_state.forbid_request_replay:
         return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
         # An accepted response is only replayable under the output-free
@@ -1129,7 +1129,7 @@ def _websocket_precreated_auth_error_code(
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
 ) -> str | None:
-    if request_state is None:
+    if request_state is None or request_state.forbid_request_replay:
         return None
     if request_state.last_downstream_sequence_number is not None:
         return None

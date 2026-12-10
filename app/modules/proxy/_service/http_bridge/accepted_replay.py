@@ -137,6 +137,8 @@ def _http_bridge_accepted_capacity_retry_allowed(request_state: _WebSocketReques
     client-supplied anchor before the wait keeps that terminal forwarded
     unchanged, exactly as the bare transparent-code branch already does.
     """
+    if request_state.forbid_request_replay:
+        return False
     accepted = request_state.response_id is not None and not request_state.awaiting_response_created
     if not accepted or request_state.previous_response_id is None:
         return True

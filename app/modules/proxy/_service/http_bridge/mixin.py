@@ -35,6 +35,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
+from app.core.clients.proxy_websocket import UpstreamWebSocket
 from app.core.clock import clock_for, scheduler_for
 from app.core.errors import openai_error
 from app.core.metrics.prometheus import (
@@ -45,9 +46,11 @@ from app.core.metrics.prometheus import (
     bridge_prompt_cache_locality_miss_total,
     bridge_soft_local_rebind_total,
 )
+from app.core.openai.model_registry import get_model_registry
 from app.core.utils.locks import fast_lock
 from app.core.utils.request_id import ensure_request_scope_id
 from app.db.models import (
+    Account,
     DashboardSettings,
     StickySessionKind,
 )
@@ -55,6 +58,7 @@ from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyRequestUsageBudget,
 )
+from app.modules.proxy._load_balancer.model_eligibility import published_route_account_ids
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -97,6 +101,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_owner_instance,
     _http_bridge_owner_lookup_unavailable_error_envelope,
     _http_bridge_parallel_fork_key,
+    _http_bridge_peer_has_required_catalog,
     _http_bridge_previous_response_alias_key,
     _http_bridge_previous_response_owner_unavailable_error,
     _http_bridge_reconnect_connect_failure,
@@ -116,6 +121,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_wait_for_registration,
     _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
+    _HTTPBridgeInactiveOwnerCatalogError,
     _log_http_bridge_event,
     _log_http_bridge_startup_wait_timeout,
     _mark_http_bridge_reader_handoff_reconnect_failed,
@@ -172,6 +178,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
+    _selection_account_scope,
     _sleep_for_account_selection_recovery,
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
@@ -291,51 +298,6 @@ class _HTTPBridgeMixin(
         self._http_bridge_background_cleanup_failed |= any(isinstance(result, BaseException) for result in results)
         return not self._http_bridge_background_cleanup_failed
 
-    async def _fail_http_bridge_inflight_session_creation(
-        self,
-        key: "_HTTPBridgeSessionKey",
-        inflight_future: asyncio.Future["_HTTPBridgeSession"] | None,
-        exc: BaseException,
-    ) -> bool:
-        if inflight_future is None:
-            return False
-        async with self._http_bridge_lock:
-            current_future = self._http_bridge_inflight_sessions.get(key)
-            if current_future is not inflight_future:
-                return False
-            if getattr(inflight_future, "_http_bridge_handoff", False):
-                return False
-            self._http_bridge_inflight_sessions.pop(key, None)
-            if inflight_future.done():
-                return True
-            if isinstance(exc, asyncio.CancelledError):
-                inflight_future.cancel()
-            else:
-                inflight_future.set_exception(exc)
-                inflight_future.exception()
-            return True
-
-    async def _evict_http_bridge_inflight_waiter(
-        self,
-        inflight_future: asyncio.Future["_HTTPBridgeSession"],
-        exc: BaseException,
-    ) -> "_HTTPBridgeSessionKey | None":
-        async with self._http_bridge_lock:
-            stale_key = None
-            for candidate_key, candidate_future in self._http_bridge_inflight_sessions.items():
-                if candidate_future is inflight_future:
-                    stale_key = candidate_key
-                    break
-            if stale_key is None:
-                return None
-            if getattr(inflight_future, "_http_bridge_handoff", False):
-                return None
-            self._http_bridge_inflight_sessions.pop(stale_key, None)
-            if not inflight_future.done():
-                inflight_future.set_exception(exc)
-                inflight_future.exception()
-            return stale_key
-
     @overload
     async def _get_or_create_http_bridge_session(
         self,
@@ -369,6 +331,7 @@ class _HTTPBridgeMixin(
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
         short_window_reroute_safe: Callable[[], bool] | None = None,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -403,6 +366,7 @@ class _HTTPBridgeMixin(
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
         short_window_reroute_safe: Callable[[], bool] | None = None,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -436,6 +400,7 @@ class _HTTPBridgeMixin(
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
         short_window_reroute_safe: Callable[[], bool] | None = None,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -1538,6 +1503,8 @@ class _HTTPBridgeMixin(
                     "deferred_account_backoff_lifecycle": deferred_account_backoff_lifecycle,
                     "defer_account_health_writes": defer_account_health_writes,
                 }
+                if require_cataloged_peer:
+                    create_kwargs["require_cataloged_peer"] = True
                 try:
                     create_signature = inspect.signature(create_session)
                 except (TypeError, ValueError):
@@ -1667,6 +1634,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        require_cataloged_peer: bool = False,
     ) -> "_HTTPBridgeSession":
         request_state = _WebSocketRequestState(
             request_id=f"http_bridge_connect_{uuid4().hex}",
@@ -1679,6 +1647,7 @@ class _HTTPBridgeMixin(
             thread_affinity_last_touch_at=clock_for(self).monotonic(),
             api_key_reservation_last_touch_at=clock_for(self).monotonic(),
             transport=_REQUEST_TRANSPORT_HTTP,
+            require_cataloged_peer=require_cataloged_peer,
         )
         deadline = (
             request_deadline
@@ -1699,7 +1668,24 @@ class _HTTPBridgeMixin(
             preferred_account_id,
             affinity.reallocate_sticky,
         )
+        connect_headers = _websocket_safe_headers_with_turn_state(headers, _sticky_key_from_turn_state_header(headers))
         selected_account_lease: AccountLease | None = None
+
+        async def open_upstream(account: Account) -> UpstreamWebSocket | None:
+            nonlocal selected_account_lease
+            if not _http_bridge_peer_has_required_catalog(request_state, account.id):
+                await self._load_balancer.release_account_lease(selected_account_lease)
+                selected_account_lease = None
+                excluded_account_ids.add(account.id)
+                return None
+            return await _call_with_supported_optional_kwargs(
+                self._open_upstream_websocket_with_budget,
+                account,
+                connect_headers,
+                optional_kwargs={"request_state": request_state},
+                timeout_seconds=self._remaining_budget_seconds(deadline),
+            )
+
         while True:
             select_kwargs = {
                 "request_id": request_state.request_log_id or request_state.request_id,
@@ -1724,6 +1710,16 @@ class _HTTPBridgeMixin(
                 "fallback_on_preferred_account_unavailable": fallback_on_preferred_account_unavailable,
                 **({"avoid_long_primary_exhaustion": True} if key.affinity_kind == _SHORT_WINDOW_QUOTA_FORK else {}),
             }
+            if require_cataloged_peer:
+                # Scope the catalog filter to proven peers before it runs. An
+                # excluded reauth owner must not force a plan-level fallback.
+                catalog_ids = published_route_account_ids(
+                    get_model_registry(), model=request_model, service_tier=request_service_tier
+                )
+                catalog_ids -= excluded_account_ids
+                if not _selection_account_scope(api_key, catalog_ids):
+                    raise _http_bridge_previous_response_owner_unavailable_error(pool_empty=True)
+                select_kwargs["routing_account_ids"] = catalog_ids
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
             account = selection.account
@@ -1742,14 +1738,18 @@ class _HTTPBridgeMixin(
                     require_preferred_account
                     and preferred_account_id is not None
                     and preferred_account_is_continuity_owner
-                    and selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated")
                 ):
-                    raise _http_bridge_owner_capacity_limited_error(
-                        selection
-                    ) or _http_bridge_previous_response_owner_unavailable_error(
-                        hold_expired=bool(selection.owner_hold_expired),
-                        pool_empty=selection.continuity_owner_pool_empty,
-                    )
+                    if selection.inactive_owner_catalog:
+                        raise _HTTPBridgeInactiveOwnerCatalogError(
+                            selection_failure_error(selection), pool_empty=selection.continuity_owner_pool_empty
+                        )
+                    if selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated"):
+                        raise _http_bridge_owner_capacity_limited_error(
+                            selection
+                        ) or _http_bridge_previous_response_owner_unavailable_error(
+                            hold_expired=bool(selection.owner_hold_expired),
+                            pool_empty=selection.continuity_owner_pool_empty,
+                        )
                 raise selection_failure_error(selection)
             if require_preferred_account and preferred_account_id is not None and account.id != preferred_account_id:
                 await self._load_balancer.release_account_lease(selected_account_lease)
@@ -1774,20 +1774,8 @@ class _HTTPBridgeMixin(
                     account,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
                 )
-                connect_headers = _websocket_safe_headers_with_turn_state(
-                    headers, _sticky_key_from_turn_state_header(headers)
-                )
-                upstream = await _call_with_supported_optional_kwargs(
-                    self._open_upstream_websocket_with_budget,
-                    account,
-                    connect_headers,
-                    optional_kwargs={"request_state": request_state},
-                    timeout_seconds=self._remaining_budget_seconds(deadline),
-                )
-                _record_same_account_takeover(
-                    preferred_account_id=preferred_account_id,
-                    selected_account_id=account.id,
-                )
+                if (upstream := await open_upstream(account)) is None:
+                    continue
                 break
             except ProxyResponseError as exc:
                 if await proxy_connect_failover.handle(
@@ -1811,19 +1799,8 @@ class _HTTPBridgeMixin(
                         force=True,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
-                    connect_headers = _websocket_safe_headers_with_turn_state(
-                        headers, _sticky_key_from_turn_state_header(headers)
-                    )
-                    upstream = await self._open_upstream_websocket_with_budget(
-                        account,
-                        connect_headers,
-                        timeout_seconds=self._remaining_budget_seconds(deadline),
-                        request_state=request_state,
-                    )
-                    _record_same_account_takeover(
-                        preferred_account_id=preferred_account_id,
-                        selected_account_id=account.id,
-                    )
+                    if (upstream := await open_upstream(account)) is None:
+                        continue
                     break
                 except ProxyResponseError as retry_exc:
                     if await proxy_connect_failover.handle(
@@ -1936,6 +1913,7 @@ class _HTTPBridgeMixin(
                 await self._load_balancer.release_account_lease(selected_account_lease)
                 selected_account_lease = None
                 raise
+        _record_same_account_takeover(preferred_account_id=preferred_account_id, selected_account_id=account.id)
         session = _HTTPBridgeSession(
             key=key,
             headers=connect_headers,

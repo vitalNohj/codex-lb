@@ -64,6 +64,7 @@ from app.core.metrics.prometheus import (
     http_bridge_prewarm_total,
     http_bridge_stuck_retire_total,
 )
+from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
@@ -83,6 +84,7 @@ from app.db.models import (
 from app.modules.api_keys.service import (
     ApiKeyData,
 )
+from app.modules.proxy._load_balancer.model_eligibility import published_route_account_ids
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -3448,6 +3450,14 @@ class _HTTPBridgeEmptyOwnerPoolError(ProxyResponseError):
     """The owner is unavailable and no eligible peer exists for recovery."""
 
 
+class _HTTPBridgeInactiveOwnerCatalogError(ProxyResponseError):
+    """Local proof of catalog loss, not a transferable replay authorization."""
+
+    def __init__(self, selection_error: ProxyResponseError, *, pool_empty: bool) -> None:
+        super().__init__(selection_error.status_code, selection_error.payload)
+        self.pool_empty = pool_empty
+
+
 def _http_bridge_previous_response_owner_unavailable_error(
     *,
     hold_expired: bool = False,
@@ -3472,6 +3482,24 @@ _HTTP_BRIDGE_OWNER_CAPACITY_LIMITED_MESSAGE: Final = (
     "The account that owns this conversation is busy. Retry in a few seconds, "
     "or resend the full conversation without previous_response_id to continue on another account."
 )
+
+
+def _http_bridge_peer_has_required_catalog(request_state: _WebSocketRequestState, account_id: str) -> bool:
+    return not request_state.require_cataloged_peer or account_id in published_route_account_ids(
+        get_model_registry(), model=request_state.model, service_tier=request_state.requested_service_tier
+    )
+
+
+class _HTTPBridgePeerCatalogChangedError(ProxyResponseError):
+    def __init__(self, account_id: str) -> None:
+        error = _http_bridge_previous_response_owner_unavailable_error()
+        super().__init__(error.status_code, error.payload, local_pre_dispatch_refusal=True)
+        self.account_id = account_id
+
+
+def _require_http_bridge_cataloged_peer(request_state: _WebSocketRequestState, account_id: str) -> None:
+    if not _http_bridge_peer_has_required_catalog(request_state, account_id):
+        raise _HTTPBridgePeerCatalogChangedError(account_id)
 
 
 def _http_bridge_owner_capacity_limited_error(selection: Any) -> ProxyResponseError | None:
