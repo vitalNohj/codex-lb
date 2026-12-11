@@ -25,11 +25,14 @@ from app.modules.proxy.sidecar_routing import SidecarRoutingEntry, resolve_sidec
 
 pytestmark = pytest.mark.unit
 
+_MODELS_AND_RATE_SCALES = (("gpt-6.2-sol", 1), ("gpt-6.2-astra", 4), ("gpt-6.3-astra", 4))
+_MODELS = tuple(model for model, _ in _MODELS_AND_RATE_SCALES)
 
-@pytest.mark.parametrize("model,scale", [("gpt-6.2-sol", 1), ("gpt-6.2-astra", 4)])
+
+@pytest.mark.parametrize("model,scale", _MODELS_AND_RATE_SCALES)
 @pytest.mark.parametrize("input_tokens", [1000, 272_000, 272_001, 872_000])
 @pytest.mark.parametrize("tier,multiplier", [(None, 1), ("default", 1), ("priority", 2), ("fast", 2), ("batch", 0.5)])
-def test_gpt62_published_rates_and_settlement(model, scale, input_tokens, tier, multiplier):
+def test_published_rates_and_settlement(model, scale, input_tokens, tier, multiplier):
     resolved = get_pricing_for_model(model)
     assert resolved is not None
     price = resolved[1]
@@ -71,8 +74,8 @@ def test_gpt62_published_rates_and_settlement(model, scale, input_tokens, tier, 
     assert rates["cache_write_12h"] == write_12h
 
 
-@pytest.mark.parametrize("model", ["gpt-6.2-sol", "gpt-6.2-astra"])
-def test_gpt62_rates_have_one_authority_even_after_catalog_refresh(monkeypatch, model):
+@pytest.mark.parametrize("model", _MODELS)
+def test_rates_have_one_authority_even_after_catalog_refresh(monkeypatch, model):
     monkeypatch.setattr(pricing_catalog, "_prices", None)
     assert pricing_catalog.get_active_prices()[model] is DEFAULT_PRICING_MODELS[model]
     pricing_catalog.install_prices(
@@ -88,19 +91,26 @@ def test_gpt62_rates_have_one_authority_even_after_catalog_refresh(monkeypatch, 
     assert get_pricing_for_model(alias) == (model, DEFAULT_PRICING_MODELS[model])
 
 
-@pytest.mark.parametrize("family", ["sol", "astra"])
+@pytest.mark.parametrize("canonical", _MODELS)
 @pytest.mark.parametrize("prefix", ["", "codex/", "openai/", "cc/", "cp-", "cp_"])
-@pytest.mark.parametrize("suffix", ["", "-2026-11-17", "-20261117", "-high", "-2026-11-17-fast"])
-def test_gpt62_names_resolve_only_to_their_own_price(family, prefix, suffix):
-    canonical = f"gpt-6.2-{family}"
+@pytest.mark.parametrize("suffix", ["", "-2026-12-11", "-20261211", "-high", "-2026-12-11-fast"])
+def test_names_resolve_only_to_their_own_price(canonical, prefix, suffix):
     requested = (prefix + canonical + suffix).upper()
     assert resolve_versioned_model_id(requested) == (canonical if prefix in ("", "codex/", "openai/") else None)
     resolved = get_pricing_for_model(requested)
     assert resolved is not None
     assert resolved[0] == canonical
     assert resolved[1] is DEFAULT_PRICING_MODELS[canonical]
-    older = {key: value for key, value in DEFAULT_PRICING_MODELS.items() if not key.startswith("gpt-6.2-")}
-    assert get_pricing_for_model(requested, older) is None
+    other_models = {key: value for key, value in DEFAULT_PRICING_MODELS.items() if key != canonical}
+    assert get_pricing_for_model(requested, other_models) is None
+
+
+@pytest.mark.parametrize("suffix", ["low", "medium", "high", "xhigh", "max", "ultra", "fast", "priority"])
+def test_astra_63_supported_suffixes_use_canonical_pricing(suffix):
+    model = "gpt-6.3-astra"
+    alias = f"codex/{model}-{suffix}"
+    assert resolve_versioned_model_id(alias) == model
+    assert get_pricing_for_model(alias) == (model, DEFAULT_PRICING_MODELS[model])
 
 
 @pytest.mark.parametrize(
@@ -114,18 +124,21 @@ def test_gpt62_names_resolve_only_to_their_own_price(family, prefix, suffix):
         "gpt-6-2-sol",
         "gpt-6.2-luna",
         "cc/cc/gpt-6.2-sol",
+        "gpt-6.3-astra-law",
+        "gpt-6.3-astra-ultrafast",
+        "gpt-6.3-astra-persistent",
+        "gpt-6.3-astra-flex",
     ],
 )
-def test_gpt62_names_do_not_swallow_other_models(requested):
+def test_names_do_not_swallow_other_models(requested):
     assert resolve_versioned_model_id(requested) is None
     assert get_pricing_for_model(requested, DEFAULT_PRICING_MODELS) is None
 
 
-@pytest.mark.parametrize("family", ["sol", "astra"])
+@pytest.mark.parametrize("canonical", _MODELS)
 @pytest.mark.parametrize("outer", ["cc/", "cp-", "cp_"])
 @pytest.mark.parametrize("inner", ["cc/", "cp-", "cp_"])
-def test_gpt62_authorization_never_strips_a_second_routing_prefix(family, outer, inner):
-    canonical = f"gpt-6.2-{family}"
+def test_authorization_never_strips_a_second_routing_prefix(canonical, outer, inner):
     entries = (
         SidecarRoutingEntry(
             provider="claude",
