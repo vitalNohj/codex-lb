@@ -91,8 +91,10 @@ bootstrap entries, and 14 Claude bounds. Their served prices/windows stay the
 same. The verified GPT-6.1 Sol input window is corrected to **872,000**. The
 already merged GPT-6.2 Sol/Astra data now lives here too: 872K input ceilings,
 128K output fallback, full Standard/Priority/Batch and 12-hour write rates, and
-no invented Flex tier. A live
-Codex catalog's declared ceiling also replaces its smaller client default.
+no invented Flex tier. GPT-6.3 Astra has the same published rates and Codex
+input ceiling. Its local entry does not add any account entitlements. A live
+Codex catalog's declared ceiling replaces its smaller client default and can
+lower a local ceiling.
 Newly available exact-id upstream metadata also fills formerly unknown
 capabilities (for example Claude Opus 5), using the existing output-bound rules.
 The old separate fallback table disagreed with the active snapshot for GPT-5.6

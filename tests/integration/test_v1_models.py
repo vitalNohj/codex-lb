@@ -2413,9 +2413,12 @@ async def test_hidden_same_slug_source_does_not_shadow_retained_metadata_for_cod
     assert "gpt-5.6-sol" not in {item["id"] for item in resp.json()["data"]}
 
 
+_NATIVE_WINDOW_MODELS = {"gpt-6.2-sol": 500_000, "gpt-6.2-astra": 272_000, "gpt-6.3-astra": 272_000}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("override,expected", [(None, 872_000), (515_000, 515_000), (1_050_000, 872_000)])
-async def test_gpt62_catalog_windows_and_prices_share_settlement(async_client, monkeypatch, override, expected):
+async def test_gpt6_catalog_windows_and_prices_share_settlement(async_client, monkeypatch, override, expected):
     from app.core.usage.pricing import get_pricing_for_model
     from app.modules.proxy.model_pricing import model_pricing
 
@@ -2424,24 +2427,24 @@ async def test_gpt62_catalog_windows_and_prices_share_settlement(async_client, m
             _make_upstream_model(slug, raw=_raw_with_max_context_window(872_000)),
             context_window=window,
         )
-        for slug, window in (("gpt-6.2-sol", 500_000), ("gpt-6.2-astra", 272_000), ("gpt-6.1-sol", 500_000))
+        for slug, window in {**_NATIVE_WINDOW_MODELS, "gpt-6.1-sol": 500_000}.items()
     ]
     await get_model_registry().update({"pro": models})
 
     async def overrides():
-        return {} if override is None else {"gpt-6.2-sol": override, "gpt-6.2-astra": override}
+        return {} if override is None else dict.fromkeys(_NATIVE_WINDOW_MODELS, override)
 
     monkeypatch.setattr(proxy_api, "_effective_context_window_overrides", overrides)
     for path in ("/v1/models", "/backend-api/codex/models"):
         response = await async_client.get(path)
         assert response.status_code == 200, response.text
         body = response.json()
-        assert {"gpt-6.2-sol", "gpt-6.2-astra"} <= {entry["id"] for entry in body["data"]}
+        assert _NATIVE_WINDOW_MODELS.keys() <= {entry["id"] for entry in body["data"]}
         for entry in body["data"]:
             if entry["id"] == "gpt-6.1-sol":
                 # The shared catalog also uses the verified 6.1 usable ceiling.
                 assert entry["context_length"] == 872_000
-            if entry["id"] not in ("gpt-6.2-sol", "gpt-6.2-astra"):
+            if entry["id"] not in _NATIVE_WINDOW_MODELS:
                 continue
             assert entry["context_length"] == expected
             assert entry["contextLength"] == expected
@@ -2457,7 +2460,7 @@ async def test_gpt62_catalog_windows_and_prices_share_settlement(async_client, m
             assert "flex" not in entry["pricing"]
         if "models" in body:
             by_slug = {entry["slug"]: entry for entry in body["models"]}
-            for slug in ("gpt-6.2-sol", "gpt-6.2-astra"):
+            for slug in _NATIVE_WINDOW_MODELS:
                 assert by_slug[slug]["context_window"] == expected
                 assert by_slug[slug]["max_context_window"] == expected
                 resolved = get_pricing_for_model(slug)
@@ -2465,15 +2468,54 @@ async def test_gpt62_catalog_windows_and_prices_share_settlement(async_client, m
                 assert by_slug[slug]["pricing"] == model_pricing(resolved[1]).model_dump()
 
 
-@pytest.mark.parametrize("slug", ["gpt-6.2-sol", "gpt-6.2-astra"])
-def test_gpt62_verified_default_honors_a_lower_backend_ceiling(slug):
+@pytest.mark.parametrize("slug", _NATIVE_WINDOW_MODELS)
+def test_gpt6_verified_default_honors_a_lower_backend_ceiling(slug):
     model = _make_upstream_model(slug, raw=_raw_with_max_context_window(600_000))
     assert proxy_api._resolved_context_window(model, {}) == 600_000
 
 
-@pytest.mark.parametrize("slug", ["gpt-6.2-sol", "gpt-6.2-astra"])
-def test_gpt62_verified_subscription_window_does_not_override_custom_sources(slug):
+@pytest.mark.parametrize("slug", _NATIVE_WINDOW_MODELS)
+def test_gpt6_verified_subscription_window_does_not_override_custom_sources(slug):
     from app.core.openai.model_registry import MODEL_SOURCE_KIND_OPENAI_COMPATIBLE
 
     model = replace(_make_upstream_model(slug), source_kind=MODEL_SOURCE_KIND_OPENAI_COMPATIBLE)
     assert proxy_api._resolved_context_window(model, {}) == 272_000
+
+
+@pytest.mark.asyncio
+async def test_astra_63_listing_depends_on_live_codex_catalog(async_client):
+    slug = "gpt-6.3-astra"
+    registry = get_model_registry()
+    sol = _make_upstream_model("gpt-6.2-sol")
+    await registry.update({"pro": [sol]})
+    response = await async_client.get("/v1/models")
+    assert response.status_code == 200
+    assert slug not in {entry["id"] for entry in response.json()["data"]}
+
+    efforts = ("low", "medium", "high", "xhigh", "max", "ultra")
+    astra = replace(
+        _make_upstream_model(
+            slug,
+            raw={
+                **_raw_with_max_context_window(872_000),
+                "service_tiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}],
+                "additional_speed_tiers": ["fast"],
+            },
+        ),
+        input_modalities=("text", "image", "audio"),
+        supported_reasoning_levels=tuple(
+            ReasoningLevel(effort=effort, description=effort) for effort in (*efforts, "persistent")
+        ),
+        default_reasoning_level="low",
+    )
+    await registry.update({"pro": [sol, astra]})
+    response = await async_client.get("/backend-api/codex/models")
+    assert response.status_code == 200
+    body = response.json()
+    wire = next(entry for entry in body["models"] if entry["slug"] == slug)
+    assert wire["default_reasoning_level"] == "low"
+    assert [level["effort"] for level in wire["supported_reasoning_levels"]] == list(efforts)
+    assert wire["additional_speed_tiers"] == ["fast"]
+    assert [tier["id"] for tier in wire["service_tiers"]] == ["priority"]
+    data = next(entry for entry in body["data"] if entry["id"] == slug)
+    assert data["capabilities"]["input_modalities"] == ["text", "image", "audio"]

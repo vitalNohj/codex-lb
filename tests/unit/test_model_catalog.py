@@ -31,7 +31,7 @@ def isolated_sources(monkeypatch):
     monkeypatch.setattr(model_registry, "_model_registry", model_registry.ModelRegistry())
 
 
-def test_every_pre_migration_served_price_is_exactly_unchanged():
+def test_every_compatibility_fixture_price_matches_exactly():
     for model, expected in BASELINE["prices"].items():
         record = catalog.resolve_model(model)
         assert record.price is not None, model
