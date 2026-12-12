@@ -4,11 +4,12 @@
  * your API key to the configured server. Each image is saved in the session's folder and shown in the chat.
  */
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Context, withAbortSignal } from "@earendil-works/chord/context";
+import { type Context, withAbortSignal, withoutAbortSignal } from "@earendil-works/chord/context";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
 import { defineExtension, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -506,9 +507,9 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
     return `images/${stamp}-${slug}${attempt > 1 ? `-${attempt}` : ""}.${format === "jpeg" ? "jpg" : format}`;
 }
 
-// Pi's execution environment has no create-if-absent write, so this extension's saves run one at a time: two calls
+// Pi's execution environment has no no-replace rename, so this extension's saves run one at a time: two calls
 // that end in the same second cannot both take the same free name. Another program that makes the same file between
-// the check and the write is not guarded against (see the README).
+// the final check and rename is not guarded against (see the README).
 let saving: Promise<unknown> = Promise.resolve();
 
 /** `work`, or the stop or time-out error as soon as `signal` fires. The work itself goes on unwatched. */
@@ -525,8 +526,8 @@ function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
-    // Until the write starts, the call ends at once on Stop or at the deadline, and its turn is skipped. Once the write
-    // starts, the write's own result decides, so a file that was written is always reported.
+    // Until the write starts, Stop or the deadline skips the call's turn. After that, wait for the save's result so an
+    // image published by the final rename is always reported.
     const state = { writing: false };
     const turn = saving.then(() => saveFree(env, prompt, now, bytes, format, context, signal, state));
     saving = turn.catch(() => {});
@@ -540,27 +541,50 @@ function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, forma
     });
 }
 
-async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
-    state: { writing: boolean }): Promise<string> {
+async function findFreeName(env: Env, name: (attempt: number) => string, context: Context, signal: AbortSignal): Promise<string> {
     for (let attempt = 1; attempt <= 100; attempt++) {
-        const path = imageFileName(prompt, now, format, attempt);
-        // A stopped call does no file work at all, and a stop during this read-only check frees the queue at once.
         const stopped = abortError(signal);
         if (stopped) throw stopped;
+        const path = name(attempt);
         const exists = await untilStopped(env.exists(path, context), signal);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
-        if (exists.value) continue;
-        const aborted = abortError(signal);
-        if (aborted) throw aborted;
-        state.writing = true;
-        // From here the write decides: it is a stop only if the write itself says so.
-        const written = await env.writeFile(path, bytes, context);
-        if (!written.ok) {
-            throw written.error.code === "aborted" ? abortError(signal) ?? new Error(STOPPED) : new Error("Could not save the image in the session's folder.");
-        }
-        return path;
+        if (!exists.value) return path;
     }
     throw new Error("Could not find a free file name in the images folder.");
+}
+
+async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
+    state: { writing: boolean }): Promise<string> {
+    const name = (attempt: number) => imageFileName(prompt, now, format, attempt);
+    await findFreeName(env, name, context, signal);
+    const stopped = abortError(signal);
+    if (stopped) throw stopped;
+    state.writing = true;
+
+    // Runner writes can stop between chunks. Publish from a sibling only after the full write succeeds.
+    const temporary = `images/.openai-image-${randomUUID()}.tmp`;
+    let published = false;
+    try {
+        const written = await env.writeFile(temporary, bytes, context);
+        if (!written.ok) throw saveError(written.error.code, signal);
+        // Other programs may take or free names during the upload. Check them all again before publishing.
+        const path = await findFreeName(env, name, context, signal);
+        const renamed = await env.renameFile(temporary, path, context);
+        if (!renamed.ok) throw saveError(renamed.error.code, signal);
+        published = true;
+        return path;
+    } finally {
+        if (!published) {
+            // Attempt cleanup even after Stop, but do not wait indefinitely for an offline runner.
+            const cleanup = AbortSignal.timeout(2_000);
+            const cleanupContext = withAbortSignal(cleanup, withoutAbortSignal(context));
+            await untilStopped(env.remove(temporary, { force: true }, cleanupContext), cleanup).catch(() => {});
+        }
+    }
+}
+
+function saveError(code: string, signal: AbortSignal): Error {
+    return code === "aborted" ? abortError(signal) ?? new Error(STOPPED) : new Error("Could not save the image in the session's folder.");
 }
 
 /** The image for the chat model: within the size that Pi's `read` tool uses, or nothing when it cannot be made so. */
@@ -607,6 +631,8 @@ export async function otherCopies(dataDir: string, self: string): Promise<string
 }
 
 export const pocketApi = 2;
+// All session files are read and written through api.env.
+export const remoteSessions = true;
 
 export default async function createOpenAiImage(host: Host, web: Web) {
     const others = await otherCopies(host.dataDir, basename(fileURLToPath(import.meta.url)));

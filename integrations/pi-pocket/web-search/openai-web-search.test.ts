@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Host, Web } from "./_pocket.d.ts";
-import createOpenAiWebSearch from "./openai-web-search.ts";
+import createOpenAiWebSearch, { remoteSessions } from "./openai-web-search.ts";
 
 const TOOL_NAMES = ["openai_web_search", "openai_web_fetch"];
 const REMOVE_ORIGINAL = "Remove the older web search file from your extensions folder: web-search.ts. Then turn OpenAI Web Search off and on again.";
@@ -25,6 +25,10 @@ async function fixture(t: TestContext) {
         settings,
     };
 }
+
+test("opts into Pi Pocket runner sessions", () => {
+    assert.equal(remoteSessions, true);
+});
 
 test("registers the OpenAI tools when the older drop-ins are absent", async (t) => {
     const { load, settings } = await fixture(t);

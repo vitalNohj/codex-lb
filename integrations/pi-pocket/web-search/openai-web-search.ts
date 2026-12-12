@@ -267,6 +267,8 @@ async function olderDropIns(dataDir: string): Promise<string[]> {
 }
 
 export const pocketApi = 2;
+// Search and public page reads run on the server and do not access session files.
+export const remoteSessions = true;
 
 export default async function createOpenAiWebSearch(host: Host, web: Web) {
     const older = await olderDropIns(host.dataDir);

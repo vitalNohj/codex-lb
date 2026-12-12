@@ -13,9 +13,10 @@ Each call makes one image. The image shows in the chat and is saved in the
 session's folder as `images/<time>-<prompt>.<png|jpg|webp>`, for example
 `images/20261209-183005-a-red-fox-in-the-snow.png`. The tool result names the
 saved file. The extension picks a free name, and its own calls save one at a
-time, so one image never replaces another. Pi's file access has no atomic
-"create only if absent" write, so a file that another program makes at the
-same name in the same moment can still be replaced.
+time, so its own calls do not replace each other's images. It writes to a
+hidden temporary file, checks the name again, then renames the complete image.
+Pi does not offer a no-replace rename, so another program could still take the
+name between the final check and the rename.
 
 ## Set up
 
