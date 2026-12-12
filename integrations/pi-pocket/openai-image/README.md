@@ -87,11 +87,12 @@ exact pixel dimensions. Erase only the region to edit to full transparency
 and pass the PNG's path as `mask`. Ask to keep everything outside that region
 unchanged. Do not use the input image itself as the mask.
 
-Use `mask` only if you have a valid mask and know the route honors this rule,
-such as ChatGPT sign-in or a compatible server. Omit `mask` with the Codex LB
-Images API: it currently tells the model to edit opaque regions instead.
-Describe the region to edit in the prompt. For identical pixels outside the
-edit, composite the edited region back onto the original.
+Pi's edit guide says which route is active without showing the Server URL or
+API key. ChatGPT sign-in supports this transparency rule. With a configured
+server, use `mask` only if you know it honors the rule. Omit `mask` with the
+Codex LB Images API: it currently tells the model to edit opaque regions
+instead. Describe the region to edit in the prompt. For identical pixels
+outside the edit, composite the edited region back onto the original.
 
 ## Write the prompt
 

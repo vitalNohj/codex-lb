@@ -149,7 +149,7 @@ test("describes how to prompt and call both image tools", async (t) => {
 });
 
 test("includes the image prompt guide only for available tools, including script-only calls", async (t) => {
-    const { load } = await fixture(t);
+    const { load, settings } = await fixture(t);
     const extension = await load();
     const [generate, edit] = extension.tools ?? [];
     const [guide] = extension.sections ?? [];
@@ -169,10 +169,19 @@ test("includes the image prompt guide only for available tools, including script
     assert.match(change, /Honor the requested output size or shape.*scale and round both sides.*aspect ratio/);
     assert.match(change, /what it shows and its role.*not by position alone/);
     assert.match(change, /erase only the region to edit to full transparency/);
-    assert.match(change, /Omit the mask unless you have a valid mask and know the route honors the transparency rule/);
-    assert.match(change, /Codex LB's Images API currently targets opaque regions, so omit the mask there/);
+    assert.match(change, /uses ChatGPT sign-in, which supports editing the mask's fully transparent regions/);
     assert.equal(await render([generate, edit]), change);
     assert.equal(await render([], [{ ...edit, callers: ["tools"] }]), change);
+
+    settings.serverUrl = SERVER_URL;
+    assert.equal(await render([edit]), change);
+    settings.apiKey = SERVER_KEY;
+    const serverEdit = await render([edit]);
+    assert.ok(serverEdit);
+    assert.match(serverEdit, /uses the configured image server/);
+    assert.match(serverEdit, /Codex LB's Images API currently targets opaque regions, so omit the mask there/);
+    assert.ok(!serverEdit.includes(SERVER_URL) && !serverEdit.includes(SERVER_KEY));
+    assert.equal(await render([generate]), draw);
 });
 
 test("refuses to load while another copy is installed, even if it is off", async (t) => {

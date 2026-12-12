@@ -40,9 +40,9 @@ const EDIT_GUIDE = [
     "Honor the requested output size or shape. If none is requested, read the base image's pixel dimensions. Use them if valid; otherwise scale and round both sides within the size limits to keep its aspect ratio as close as possible.",
     'Label each input by what it shows and its role (base, reference, or insert), not by position alone. Example: "Use the black-and-white photo of the man in the desert as the base. Take only the face from the portrait of the man with glasses."',
     "Say what to change and what to keep unchanged: pose, framing, lighting, film grain, and color or black-and-white. For a likeness, keep identity features from the reference (such as beard and glasses) and match the base image's tone and grain.",
-    "For a local edit such as a face, make a separate opaque PNG at the base image's size and erase only the region to edit to full transparency. Ask to keep everything outside unchanged.",
-    "Omit the mask unless you have a valid mask and know the route honors the transparency rule. Codex LB's Images API currently targets opaque regions, so omit the mask there. Describe the region to edit in the prompt. For exact pixels outside the edit, composite the edited region onto the original.",
+    "For a local edit, describe the region to edit and ask to keep everything outside unchanged. For exact pixels outside the edit, composite the edited region onto the original.",
 ].join("\n");
+const MAKE_MASK = "On a route that follows this rule, use a mask to target one region such as a face. Make a separate opaque PNG at the base image's size and erase only the region to edit to full transparency. Omit the mask if you do not have a valid one.";
 
 const TIMEOUT_MINUTES = 10;
 const MAX_INPUT_BYTES = 49_999_999;
@@ -693,7 +693,7 @@ export default async function createOpenAiImage(host: Host, web: Web) {
         parameters: obj({
             ...options,
             images: arr(str({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: MAX_INPUT_IMAGES, description: "Paths to PNG, JPEG, or WebP images, relative to the session's folder or absolute. Images are sent in the given order. Put the base image first, then images that only supply details." }),
-            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path to a separate PNG mask with the base image's pixel dimensions. Fully transparent pixels may change. Do not use an input image as a mask. Leave it out if unsure." })),
+            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path to a separate PNG mask with the base image's pixel dimensions. Fully transparent pixels may change. Do not use an input image as a mask. Omit this field if not using a mask." })),
         }),
         execute: (args, api, context) => run(args, api, context),
     });
@@ -701,9 +701,14 @@ export default async function createOpenAiImage(host: Host, web: Web) {
     const guide = section("openai_image_guide", ({ agent }) => {
         const canCall = (name: string) => agent.tools.some((tool) => tool.name === name)
             || agent.callable?.some((tool) => tool.name === name && tool.callers?.includes("model") === false);
-        if (canCall(edit.name)) return `${IMAGE_GUIDE}\n${EDIT_GUIDE}`;
-        if (canCall(generate.name)) return IMAGE_GUIDE;
-        return undefined;
+        if (!canCall(edit.name)) return canCall(generate.name) ? IMAGE_GUIDE : undefined;
+
+        // Report the route with fixed text. Never include either setting's value.
+        const usesServer = nonblank(web.setting("serverUrl")) !== undefined && nonblank(web.setting("apiKey")) !== undefined;
+        const maskRoute = usesServer
+            ? "This edit uses the configured image server. Omit the mask unless that server honors the transparency rule. Codex LB's Images API currently targets opaque regions, so omit the mask there."
+            : "This edit uses ChatGPT sign-in, which supports editing the mask's fully transparent regions.";
+        return `${IMAGE_GUIDE}\n${EDIT_GUIDE}\n${maskRoute}\n${MAKE_MASK}`;
     });
 
     return defineExtension({ name: "openai-image", tools: [generate, edit], sections: [guide] });
