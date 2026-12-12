@@ -82,14 +82,16 @@ both sides within the limits above to stay close to its aspect ratio. For
 example, a 1500×1000 base can use `1536x1024`. Leaving `auto` can change the
 shape.
 
-For an edit to one region, make an opaque PNG at the base image's exact pixel
-dimensions. Erase only the region to edit to full transparency and pass the
-PNG's path as `mask`. Ask to keep everything outside that region unchanged.
-Use this mask with ChatGPT sign-in or an image server that follows the same
-transparency rule. Omit `mask` with the Codex LB Images API: it currently
-tells the model to edit opaque regions instead. Describe the region to edit
-in the prompt. For identical pixels outside the edit, composite the edited
-region back onto the original.
+For an edit to one region, make a separate opaque PNG at the base image's
+exact pixel dimensions. Erase only the region to edit to full transparency
+and pass the PNG's path as `mask`. Ask to keep everything outside that region
+unchanged. Do not use the input image itself as the mask.
+
+Use `mask` only if you have a valid mask and know the route honors this rule,
+such as ChatGPT sign-in or a compatible server. Omit `mask` with the Codex LB
+Images API: it currently tells the model to edit opaque regions instead.
+Describe the region to edit in the prompt. For identical pixels outside the
+edit, composite the edited region back onto the original.
 
 ## Write the prompt
 

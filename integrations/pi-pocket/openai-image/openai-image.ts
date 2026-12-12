@@ -40,7 +40,8 @@ const EDIT_GUIDE = [
     "Honor the requested output size or shape. If none is requested, read the base image's pixel dimensions. Use them if valid; otherwise scale and round both sides within the size limits to keep its aspect ratio as close as possible.",
     'Label each input by what it shows and its role (base, reference, or insert), not by position alone. Example: "Use the black-and-white photo of the man in the desert as the base. Take only the face from the portrait of the man with glasses."',
     "Say what to change and what to keep unchanged: pose, framing, lighting, film grain, and color or black-and-white. For a likeness, keep identity features from the reference (such as beard and glasses) and match the base image's tone and grain.",
-    "For a local edit such as a face, make an opaque PNG at the base image's size and erase only the region to edit to full transparency. Pass it as the mask and ask to keep everything outside unchanged. Omit the mask on Codex LB's Images API: it currently tells the model to edit opaque regions instead. For exact pixels outside the edit, composite the edited region onto the original.",
+    "For a local edit such as a face, make a separate opaque PNG at the base image's size and erase only the region to edit to full transparency. Ask to keep everything outside unchanged.",
+    "Omit the mask unless you have a valid mask and know the route honors the transparency rule. Codex LB's Images API currently targets opaque regions, so omit the mask there. Describe the region to edit in the prompt. For exact pixels outside the edit, composite the edited region onto the original.",
 ].join("\n");
 
 const TIMEOUT_MINUTES = 10;
@@ -692,7 +693,7 @@ export default async function createOpenAiImage(host: Host, web: Web) {
         parameters: obj({
             ...options,
             images: arr(str({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: MAX_INPUT_IMAGES, description: "Paths to PNG, JPEG, or WebP images, relative to the session's folder or absolute. Images are sent in the given order. Put the base image first, then images that only supply details." }),
-            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path to a PNG mask with the base image's pixel dimensions. Fully transparent pixels may change. Use only with a server that follows this rule or with ChatGPT sign-in." })),
+            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path to a separate PNG mask with the base image's pixel dimensions. Fully transparent pixels may change. Do not use an input image as a mask. Leave it out if unsure." })),
         }),
         execute: (args, api, context) => run(args, api, context),
     });
