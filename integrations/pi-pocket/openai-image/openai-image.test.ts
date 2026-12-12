@@ -11,7 +11,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PromptInput, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { Host, Web } from "./_pocket.d.ts";
-import createOpenAiImage, { imageFileName, sizeProblem } from "./openai-image.ts";
+import createOpenAiImage, { imageFileName, remoteSessions, sizeProblem } from "./openai-image.ts";
 
 const CODEX_URL = "https://chatgpt.com/backend-api/codex/responses";
 const SERVER_URL = "https://images.example/v1";
@@ -116,6 +116,10 @@ function capture(t: TestContext, reply: (request: Request) => Response | Promise
     });
     return { requests, fetch };
 }
+
+test("opts into Pi Pocket runner sessions", () => {
+    assert.equal(remoteSessions, true);
+});
 
 test("registers the two tools and the server settings", async (t) => {
     const { load, fields } = await fixture(t);

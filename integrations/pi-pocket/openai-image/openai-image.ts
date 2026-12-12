@@ -607,6 +607,8 @@ export async function otherCopies(dataDir: string, self: string): Promise<string
 }
 
 export const pocketApi = 2;
+// All session files are read and written through api.env.
+export const remoteSessions = true;
 
 export default async function createOpenAiImage(host: Host, web: Web) {
     const others = await otherCopies(host.dataDir, basename(fileURLToPath(import.meta.url)));
