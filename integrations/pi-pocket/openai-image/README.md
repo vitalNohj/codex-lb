@@ -76,16 +76,20 @@ files, relative to the session's folder or absolute, such as an attached image's
 path. The tool sends images in the order given. Put the base image first, then
 references or inserts. All input images together can be at most 50 MB.
 
-For an edit, set `size` to the base image's dimensions if valid. Otherwise
-scale and round both sides within the limits above to stay close to its aspect
-ratio. For example, a 1500×1000 base can use `1536x1024`. Leaving `auto` can
-change the shape.
+For an edit, use the requested output size or shape. If none is requested,
+set `size` to the base image's dimensions if valid. Otherwise scale and round
+both sides within the limits above to stay close to its aspect ratio. For
+example, a 1500×1000 base can use `1536x1024`. Leaving `auto` can change the
+shape.
 
 For an edit to one region, make an opaque PNG at the base image's exact pixel
 dimensions. Erase only the region to edit to full transparency and pass the
 PNG's path as `mask`. Ask to keep everything outside that region unchanged.
-The mask guides the model; for identical pixels outside the mask, composite
-the edited region back onto the original.
+Use this mask with ChatGPT sign-in or an image server that follows the same
+transparency rule. Omit `mask` with the Codex LB Images API: it currently
+tells the model to edit opaque regions instead. Describe the region to edit
+in the prompt. For identical pixels outside the edit, composite the edited
+region back onto the original.
 
 ## Write the prompt
 

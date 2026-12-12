@@ -139,12 +139,12 @@ test("describes how to prompt and call both image tools", async (t) => {
     for (const tool of [generate, edit]) {
         const { prompt, size, quality } = descriptions(tool);
         assert.match(prompt.description, /full, detailed prompt.*word for word/);
-        assert.match(size.description, /base image's aspect ratio.*Auto can change/);
+        assert.match(size.description, /base image's aspect ratio unless the user requests another size or shape.*Auto can change/);
         assert.match(quality.description, /high for final images and faces.*low for quick drafts/);
     }
     const { images, mask } = descriptions(edit);
     assert.match(images.description, /given order.*base image first/);
-    assert.match(mask.description, /same pixel dimensions.*Fully transparent pixels may change/);
+    assert.match(mask.description, /base image's pixel dimensions.*Fully transparent pixels may change/);
 });
 
 test("includes the image prompt guide only for available tools, including script-only calls", async (t) => {
@@ -165,9 +165,11 @@ test("includes the image prompt guide only for available tools, including script
 
     const change = await render([edit]);
     assert.ok(change);
-    assert.match(change, /scale and round both sides.*aspect ratio/);
+    assert.match(change, /Honor the requested output size or shape.*scale and round both sides.*aspect ratio/);
     assert.match(change, /what it shows and its role.*not by position alone/);
     assert.match(change, /erase only the region to edit to full transparency/);
+    assert.match(change, /Omit the mask on Codex LB's Images API/);
+    assert.equal(await render([generate, edit]), change);
     assert.equal(await render([], [{ ...edit, callers: ["tools"] }]), change);
 });
 
