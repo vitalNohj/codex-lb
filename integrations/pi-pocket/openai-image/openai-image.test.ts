@@ -555,12 +555,12 @@ test("a call stopped while it waits for its turn to save ends at once and saves 
     stop.abort();
     await assert.rejects(second, { message: "The image request was stopped." });
 
-    // When its turn comes, the stopped call does not even check a name.
+    // Only the first call checks its final name. The stopped call does no file work.
     const probes = t.mock.method(NodeExecutionEnv.prototype, "exists");
     release();
     assert.match((await first).text, /^Saved the image to images\/20261209-183005-fox\.png /);
     for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(probes.mock.callCount(), 0);
+    assert.equal(probes.mock.callCount(), 1);
     assert.equal(writes, 1);
     assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
 });
@@ -597,6 +597,21 @@ test("a partial write stopped between chunks leaves no image or temporary file",
     });
     assert.equal(rename.mock.callCount(), 0);
     assert.deepEqual(await readdir(join(cwd, "images")), []);
+});
+
+test("a file created during the staged write is kept and the image gets the next name", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    const existing = "images/20261209-183005-fox.png";
+    const write = NodeExecutionEnv.prototype.writeFile;
+    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async function (this: NodeExecutionEnv, ...args: Parameters<typeof write>) {
+        const result = await write.apply(this, args);
+        await writeFile(join(cwd, existing), "another writer's file");
+        return result;
+    });
+    assert.match((await call("openai_generate_image", { prompt: "Fox" })).text, /^Saved the image to images\/20261209-183005-fox-2\.png /);
+    assert.equal(await readFile(join(cwd, existing), "utf8"), "another writer's file");
+    assert.deepEqual(await readFile(join(cwd, "images/20261209-183005-fox-2.png")), RESULT);
 });
 
 test("a failed rename removes the staged image", async (t) => {

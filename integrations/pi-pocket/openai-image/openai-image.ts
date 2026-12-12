@@ -507,9 +507,9 @@ export function imageFileName(prompt: string, now: Date, format: Format, attempt
     return `images/${stamp}-${slug}${attempt > 1 ? `-${attempt}` : ""}.${format === "jpeg" ? "jpg" : format}`;
 }
 
-// Pi's execution environment has no create-if-absent write, so this extension's saves run one at a time: two calls
+// Pi's execution environment has no no-replace rename, so this extension's saves run one at a time: two calls
 // that end in the same second cannot both take the same free name. Another program that makes the same file between
-// the check and the write is not guarded against (see the README).
+// the final check and rename is not guarded against (see the README).
 let saving: Promise<unknown> = Promise.resolve();
 
 /** `work`, or the stop or time-out error as soon as `signal` fires. The work itself goes on unwatched. */
@@ -541,37 +541,38 @@ function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, forma
     });
 }
 
-async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
-    state: { writing: boolean }): Promise<string> {
-    for (let attempt = 1; attempt <= 100; attempt++) {
-        const path = imageFileName(prompt, now, format, attempt);
-        // A stopped call does no file work at all, and a stop during this read-only check frees the queue at once.
+async function findFreeName(env: Env, name: (attempt: number) => string, first: number, context: Context, signal: AbortSignal) {
+    for (let attempt = first; attempt <= 100; attempt++) {
         const stopped = abortError(signal);
         if (stopped) throw stopped;
+        const path = name(attempt);
         const exists = await untilStopped(env.exists(path, context), signal);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
-        if (exists.value) continue;
-        const aborted = abortError(signal);
-        if (aborted) throw aborted;
-        state.writing = true;
-        await publishImage(env, path, bytes, context, signal);
-        return path;
+        if (!exists.value) return { path, attempt };
     }
     throw new Error("Could not find a free file name in the images folder.");
 }
 
-async function publishImage(env: Env, path: string, bytes: Uint8Array, context: Context, signal: AbortSignal): Promise<void> {
+async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
+    state: { writing: boolean }): Promise<string> {
+    const name = (attempt: number) => imageFileName(prompt, now, format, attempt);
+    const first = await findFreeName(env, name, 1, context, signal);
+    const stopped = abortError(signal);
+    if (stopped) throw stopped;
+    state.writing = true;
+
     // Runner writes can stop between chunks. Publish from a sibling only after the full write succeeds.
     const temporary = `images/.openai-image-${randomUUID()}.tmp`;
     let published = false;
     try {
         const written = await env.writeFile(temporary, bytes, context);
         if (!written.ok) throw saveError(written.error.code, signal);
-        const stopped = abortError(signal);
-        if (stopped) throw stopped;
+        // Another program may take the name during the upload. Retry without writing the bytes again.
+        const { path } = await findFreeName(env, name, first.attempt, context, signal);
         const renamed = await env.renameFile(temporary, path, context);
         if (!renamed.ok) throw saveError(renamed.error.code, signal);
         published = true;
+        return path;
     } finally {
         if (!published) {
             // Attempt cleanup even after Stop, but do not wait indefinitely for an offline runner.
