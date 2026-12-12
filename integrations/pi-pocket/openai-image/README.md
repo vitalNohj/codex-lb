@@ -63,7 +63,7 @@ redirects. The prompt and any input images go to that server.
 | Option | Values |
 | --- | --- |
 | `size` | `auto` (default) or `WIDTHxHEIGHT`: both sides multiples of 16, at most 3840 pixels a side, the long side at most 3 times the short side, and 655,360 to 8,294,400 pixels. For example `1024x1024`, `1536x1024`, `1024x1536`, `2048x2048`, `3840x2160`. |
-| `quality` | `auto` (default), `low`, `medium`, `high`. Lower quality is faster. |
+| `quality` | `auto` (default), `low`, `medium`, `high`. Use `low` for quick drafts and `high` for final images and faces. |
 | `background` | `auto` (default) or `opaque`. `gpt-image-2` cannot make a transparent background. |
 | `output_format` | `png` (default), `jpeg`, `webp`. |
 | `output_compression` | 0 to 100, for `jpeg` and `webp` only. |
@@ -73,8 +73,42 @@ anything is sent.
 
 `openai_edit_image` also takes `images`: 1 to 16 paths of PNG, JPEG, or WebP
 files, relative to the session's folder or absolute, such as an attached image's
-path. An optional `mask` is a PNG that is transparent where the image may
-change. All input images together can be at most 50 MB.
+path. The tool sends images in the order given. Put the base image first, then
+references or inserts. All input images together can be at most 50 MB.
+
+For an edit, set `size` to the base image's dimensions if valid. Otherwise
+scale and round both sides within the limits above to stay close to its aspect
+ratio. For example, a 1500×1000 base can use `1536x1024`. Leaving `auto` can
+change the shape.
+
+For an edit to one region, make an opaque PNG at the base image's exact pixel
+dimensions. Erase only the region to edit to full transparency and pass the
+PNG's path as `mask`. Ask to keep everything outside that region unchanged.
+The mask guides the model; for identical pixels outside the mask, composite
+the edited region back onto the original.
+
+## Write the prompt
+
+The tools send the `prompt` word for word to the image model. Write the full
+instructions there. Add useful details only when the request is generic. For
+complex prompts, name the use case and use short labels as needed: Input
+images, Subject, Style/medium, Composition/framing, Lighting/mood,
+Constraints, and Avoid. Quote any text that must appear and say where it goes.
+
+Name each input by what it shows and what it supplies, not by position alone.
+Say what to change and what must stay unchanged. For example:
+
+> **Use case:** compositing. **Input images:** Base — black-and-white photo of
+> the man in the desert. Reference — portrait of the bearded man with glasses.
+> **Change:** Replace only the face in the desert photo. Keep the beard and
+> glasses from the reference. **Constraints:** Keep the base's pose, framing,
+> lighting, and background. Match its black-and-white tones and film grain.
+
+Inspect the result. If it misses the request, try once more with one targeted
+change and repeat what must stay unchanged.
+
+This prompt guidance draws on the [OpenAI Codex `imagegen` skill (Apache 2.0)](https://github.com/openai/codex/blob/main/codex-rs/skills/src/assets/samples/imagegen/SKILL.md)
+and [OpenAI's image prompting guide](https://developers.openai.com/api/docs/guides/image-prompting#prompting-fundamentals).
 
 ## Limits
 
@@ -95,10 +129,12 @@ change. All input images together can be at most 50 MB.
 
 In a temporary directory, put `openai-image.ts` and `openai-image.test.ts`
 beside Pi Pocket's `node_modules` and a copy of `types/pocket.d.ts` named
-`_pocket.d.ts`. Then run the type check and unit tests. These tests do not call
-ChatGPT or an image server.
+`_pocket.d.ts`. In that temporary directory, mark the files as ES modules and
+run the type check and unit tests. These tests do not call ChatGPT or an image
+server.
 
 ```sh
+printf '%s\n' '{"type":"module"}' > package.json
 node_modules/.bin/tsc --noEmit --strict --skipLibCheck --module nodenext \
   --target es2022 --allowImportingTsExtensions openai-image*.ts
 node --test --test-concurrency=2 openai-image.test.ts

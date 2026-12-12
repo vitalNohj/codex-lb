@@ -8,7 +8,7 @@ import { deflateSync } from "node:zlib";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { AuthResult } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
+import type { PromptInput, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { Host, Web } from "./_pocket.d.ts";
 import createOpenAiImage, { imageFileName, sizeProblem } from "./openai-image.ts";
@@ -126,6 +126,49 @@ test("registers the two tools and the server settings", async (t) => {
         ["serverUrl", "text", false],
         ["apiKey", "text", true],
     ]);
+});
+
+test("describes how to prompt and call both image tools", async (t) => {
+    const { load } = await fixture(t);
+    const [generate, edit] = (await load()).tools ?? [];
+    assert.ok(generate && edit);
+    assert.match(generate.description, /Generate one new image/);
+    assert.match(edit.description, /Edit one image or combine images/);
+
+    const descriptions = (tool: ToolRegistration) => (tool.parameters as { properties: Record<string, { description: string }> }).properties;
+    for (const tool of [generate, edit]) {
+        const { prompt, size, quality } = descriptions(tool);
+        assert.match(prompt.description, /full, detailed prompt.*word for word/);
+        assert.match(size.description, /base image's aspect ratio.*Auto can change/);
+        assert.match(quality.description, /high for final images and faces.*low for quick drafts/);
+    }
+    const { images, mask } = descriptions(edit);
+    assert.match(images.description, /given order.*base image first/);
+    assert.match(mask.description, /same pixel dimensions.*Fully transparent pixels may change/);
+});
+
+test("includes the image prompt guide only for available tools, including script-only calls", async (t) => {
+    const { load } = await fixture(t);
+    const extension = await load();
+    const [generate, edit] = extension.tools ?? [];
+    const [guide] = extension.sections ?? [];
+    assert.ok(generate && edit && guide);
+    const render = (tools: readonly ToolRegistration[], callable: readonly ToolRegistration[] = []) =>
+        guide.render({ agent: { tools, callable } } as PromptInput, BACKGROUND_CONTEXT);
+    assert.equal(await render([]), undefined);
+
+    const draw = await render([generate]);
+    assert.ok(draw);
+    assert.match(draw, /multiples of 16.*3840 px.*3 times.*655,360 to 8,294,400/);
+    assert.match(draw, /one targeted change and repeat what must stay unchanged/);
+    assert.doesNotMatch(draw, /not by position alone/);
+
+    const change = await render([edit]);
+    assert.ok(change);
+    assert.match(change, /scale and round both sides.*aspect ratio/);
+    assert.match(change, /what it shows and its role.*not by position alone/);
+    assert.match(change, /erase only the region to edit to full transparency/);
+    assert.equal(await render([], [{ ...edit, callers: ["tools"] }]), change);
 });
 
 test("refuses to load while another copy is installed, even if it is off", async (t) => {
