@@ -541,14 +541,14 @@ function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, forma
     });
 }
 
-async function findFreeName(env: Env, name: (attempt: number) => string, first: number, context: Context, signal: AbortSignal) {
-    for (let attempt = first; attempt <= 100; attempt++) {
+async function findFreeName(env: Env, name: (attempt: number) => string, context: Context, signal: AbortSignal): Promise<string> {
+    for (let attempt = 1; attempt <= 100; attempt++) {
         const stopped = abortError(signal);
         if (stopped) throw stopped;
         const path = name(attempt);
         const exists = await untilStopped(env.exists(path, context), signal);
         if (!exists.ok) throw abortError(signal) ?? new Error("Could not save the image in the session's folder.");
-        if (!exists.value) return { path, attempt };
+        if (!exists.value) return path;
     }
     throw new Error("Could not find a free file name in the images folder.");
 }
@@ -556,7 +556,7 @@ async function findFreeName(env: Env, name: (attempt: number) => string, first: 
 async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal,
     state: { writing: boolean }): Promise<string> {
     const name = (attempt: number) => imageFileName(prompt, now, format, attempt);
-    const first = await findFreeName(env, name, 1, context, signal);
+    await findFreeName(env, name, context, signal);
     const stopped = abortError(signal);
     if (stopped) throw stopped;
     state.writing = true;
@@ -567,8 +567,8 @@ async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, 
     try {
         const written = await env.writeFile(temporary, bytes, context);
         if (!written.ok) throw saveError(written.error.code, signal);
-        // Another program may take the name during the upload. Retry without writing the bytes again.
-        const { path } = await findFreeName(env, name, first.attempt, context, signal);
+        // Other programs may take or free names during the upload. Check them all again before publishing.
+        const path = await findFreeName(env, name, context, signal);
         const renamed = await env.renameFile(temporary, path, context);
         if (!renamed.ok) throw saveError(renamed.error.code, signal);
         published = true;

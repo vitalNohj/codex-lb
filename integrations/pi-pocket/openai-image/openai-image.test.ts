@@ -614,6 +614,25 @@ test("a file created during the staged write is kept and the image gets the next
     assert.deepEqual(await readFile(join(cwd, "images/20261209-183005-fox-2.png")), RESULT);
 });
 
+test("the final name scan can use an earlier name freed during upload", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    const now = new Date(NOW);
+    const candidate = (attempt: number) => join(cwd, imageFileName("Fox", now, "png", attempt));
+    await mkdir(join(cwd, "images"));
+    for (let attempt = 1; attempt < 100; attempt++) await writeFile(candidate(attempt), "occupied");
+    const write = NodeExecutionEnv.prototype.writeFile;
+    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async function (this: NodeExecutionEnv, ...args: Parameters<typeof write>) {
+        const result = await write.apply(this, args);
+        await writeFile(candidate(100), "taken during upload");
+        await rm(candidate(1));
+        return result;
+    });
+    assert.match((await call("openai_generate_image", { prompt: "Fox" })).text, /^Saved the image to images\/20261209-183005-fox\.png /);
+    assert.deepEqual(await readFile(candidate(1)), RESULT);
+    assert.equal(await readFile(candidate(100), "utf8"), "taken during upload");
+});
+
 test("a failed rename removes the staged image", async (t) => {
     const { call, cwd } = await fixture(t);
     capture(t, () => codexImage());
