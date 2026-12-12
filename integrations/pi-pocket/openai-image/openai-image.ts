@@ -10,7 +10,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Context, withAbortSignal } from "@earendil-works/chord/context";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
-import { defineExtension, defineTool, type ToolExecutionApi } from "@earendil-works/pi-durable";
+import { defineExtension, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Host, Web } from "./_pocket.d.ts";
 
@@ -29,6 +29,20 @@ const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the 
 // The mask hint follows the Images API rule that transparent areas are the ones to edit. Codex LB's hint says the
 // opposite, "non-transparent"; this drop-in keeps one rule for both paths, the one its tools describe.
 const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
+
+const IMAGE_GUIDE = [
+    "For an explicit size, both sides must be multiples of 16 and at most 3840 px. The long side can be at most 3 times the short side. The total must be 655,360 to 8,294,400 pixels.",
+    "Name the use case (such as a mockup, identity-preserve, or compositing). For complex prompts, use the labels that help: Use case, Input images, Subject, Style/medium, Composition/framing, Lighting/mood, Constraints, and Avoid. Put exact text in quotes and say where it goes.",
+    "Clarify detailed requests without adding requirements. Add useful details only to generic requests. Inspect the result. If it misses the request, try once more with one targeted change and repeat what must stay unchanged.",
+].join("\n");
+
+const EDIT_GUIDE = [
+    "Honor the requested output size or shape. If none is requested, read the base image's pixel dimensions. Use them if valid; otherwise scale and round both sides within the size limits to keep its aspect ratio as close as possible.",
+    'Label each input by what it shows and its role (base, reference, or insert), not by position alone. Example: "Use the black-and-white photo of the man in the desert as the base. Take only the face from the portrait of the man with glasses."',
+    "Say what to change and what to keep unchanged: pose, framing, lighting, film grain, and color or black-and-white. For a likeness, keep identity features from the reference (such as beard and glasses) and match the base image's tone and grain.",
+    "For a local edit, describe the region to edit and ask to keep everything outside unchanged. For exact pixels outside the edit, composite the edited region onto the original.",
+].join("\n");
+const MAKE_MASK = "On a route that follows this rule, use a mask to target one region such as a face. Make a separate opaque PNG at the base image's size and erase only the region to edit to full transparency. Omit the mask if you do not have a valid one.";
 
 const TIMEOUT_MINUTES = 10;
 const MAX_INPUT_BYTES = 49_999_999;
@@ -611,9 +625,9 @@ export default async function createOpenAiImage(host: Host, web: Web) {
     ]);
 
     const options = {
-        prompt: str({ minLength: 1, maxLength: 32_000, description: "What to draw, or what to change in the input images" }),
-        size: opt(str({ maxLength: 11, description: "auto (default) or WIDTHxHEIGHT: multiples of 16, at most 3840 px a side and 3:1, 655,360 to 8,294,400 pixels. For example 1024x1024, 1536x1024, 1024x1536, 2048x2048, 3840x2160" })),
-        quality: opt(oneOf(["low", "medium", "high", "auto"], { description: "Default auto. Lower quality is faster" })),
+        prompt: str({ minLength: 1, maxLength: 32_000, description: "Write the full, detailed prompt. The tool sends your text word for word to the image model." }),
+        size: opt(str({ maxLength: 11, description: "Output size: WIDTHxHEIGHT or auto (default). For edits, match the base image's aspect ratio unless the user requests another size or shape. Auto can change the shape." })),
+        quality: opt(oneOf(["low", "medium", "high", "auto"], { description: "Use high for final images and faces, or low for quick drafts. Default auto." })),
         background: opt(oneOf(["auto", "opaque"], { description: "Default auto. gpt-image-2 cannot make a transparent background" })),
         output_format: opt(oneOf(["png", "jpeg", "webp"], { description: "Default png" })),
         output_compression: opt(int({ minimum: 0, maximum: 100, description: "0 to 100, for jpeg or webp only (default 100)" })),
@@ -668,21 +682,34 @@ export default async function createOpenAiImage(host: Host, web: Web) {
 
     const generate = defineTool({
         name: "openai_generate_image",
-        description: "Generate one image from a prompt with OpenAI gpt-image-2. The image shows in the chat and is saved in the session's images folder. It can take a few minutes.",
+        description: "Generate one new image from a prompt with OpenAI gpt-image-2. The result shows in the chat and saves to the session's images folder.",
         parameters: obj(options),
         execute: (args, api, context) => run(args, api, context),
     });
 
     const edit = defineTool({
         name: "openai_edit_image",
-        description: "Edit images or combine them into one new image with OpenAI gpt-image-2. Give the paths of PNG, JPEG, or WebP files in the session's folder or of attached images. The result shows in the chat and is saved in the session's images folder.",
+        description: "Edit one image or combine images with OpenAI gpt-image-2. Keep the base image's composition unless the user asks to change it. The result shows in the chat and saves to the session's images folder.",
         parameters: obj({
             ...options,
-            images: arr(str({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: MAX_INPUT_IMAGES, description: "Paths of the input images, relative to the session's folder or absolute" }),
-            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path of a PNG mask: transparent where the image may change" })),
+            images: arr(str({ minLength: 1, maxLength: 4096 }), { minItems: 1, maxItems: MAX_INPUT_IMAGES, description: "Paths to PNG, JPEG, or WebP images, relative to the session's folder or absolute. Images are sent in the given order. Put the base image first, then images that only supply details." }),
+            mask: opt(str({ minLength: 1, maxLength: 4096, description: "Path to a separate PNG mask with the base image's pixel dimensions. Fully transparent pixels may change. Do not use an input image as a mask. Omit this field if not using a mask." })),
         }),
         execute: (args, api, context) => run(args, api, context),
     });
 
-    return defineExtension({ name: "openai-image", tools: [generate, edit] });
+    const guide = section("openai_image_guide", ({ agent }) => {
+        const canCall = (name: string) => agent.tools.some((tool) => tool.name === name)
+            || agent.callable?.some((tool) => tool.name === name && tool.callers?.includes("model") === false);
+        if (!canCall(edit.name)) return canCall(generate.name) ? IMAGE_GUIDE : undefined;
+
+        // Report the route with fixed text. Never include either setting's value.
+        const usesServer = nonblank(web.setting("serverUrl")) !== undefined && nonblank(web.setting("apiKey")) !== undefined;
+        const maskRoute = usesServer
+            ? "This edit uses the configured image server. Omit the mask unless that server honors the transparency rule. Codex LB's Images API currently targets opaque regions, so omit the mask there."
+            : "This edit uses ChatGPT sign-in, which supports editing the mask's fully transparent regions.";
+        return `${IMAGE_GUIDE}\n${EDIT_GUIDE}\n${maskRoute}\n${MAKE_MASK}`;
+    });
+
+    return defineExtension({ name: "openai-image", tools: [generate, edit], sections: [guide] });
 }
