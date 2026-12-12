@@ -565,27 +565,48 @@ test("a call stopped while it waits for its turn to save ends at once and saves 
     assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
 });
 
-test("a Stop after the save started still reports the saved file", async (t) => {
+test("a Stop after the rename publishes the file still reports it", async (t) => {
     const { call, cwd } = await fixture(t);
     capture(t, () => codexImage());
-    // The write finishes on disk, then returns only when the test lets it go.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    const write = NodeExecutionEnv.prototype.writeFile;
-    let writing = false;
-    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async function (this: NodeExecutionEnv, ...args: Parameters<typeof write>) {
-        const result = await write.apply(this, args);
-        writing = true;
-        await held;
+    const stop = new AbortController();
+    const rename = NodeExecutionEnv.prototype.renameFile;
+    t.mock.method(NodeExecutionEnv.prototype, "renameFile", async function (this: NodeExecutionEnv, ...args: Parameters<typeof rename>) {
+        const result = await rename.apply(this, args);
+        stop.abort();
         return result;
     });
-    const stop = new AbortController();
-    const running = call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT));
-    while (!writing) await new Promise((resolve) => setImmediate(resolve));
-    stop.abort();
-    release();
-    assert.match((await running).text, /^Saved the image to images\/20261209-183005-fox\.png /);
+    assert.match((await call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT))).text,
+        /^Saved the image to images\/20261209-183005-fox\.png /);
     assert.deepEqual(await readdir(join(cwd, "images")), ["20261209-183005-fox.png"]);
+});
+
+test("a partial write stopped between chunks leaves no image or temporary file", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    const stop = new AbortController();
+    const write = NodeExecutionEnv.prototype.writeFile;
+    t.mock.method(NodeExecutionEnv.prototype, "writeFile", async function (this: NodeExecutionEnv, ...[path, _bytes, context]: Parameters<typeof write>) {
+        assert.equal((await write.call(this, path, RESULT.subarray(0, 8), context)).ok, true);
+        assert.match(path, /^images\/\.openai-image-.*\.tmp$/);
+        stop.abort();
+        return { ok: false, error: { code: "aborted", message: "interrupted write" } };
+    });
+    const rename = t.mock.method(NodeExecutionEnv.prototype, "renameFile");
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }, withAbortSignal(stop.signal, BACKGROUND_CONTEXT)), {
+        message: "The image request was stopped.",
+    });
+    assert.equal(rename.mock.callCount(), 0);
+    assert.deepEqual(await readdir(join(cwd, "images")), []);
+});
+
+test("a failed rename removes the staged image", async (t) => {
+    const { call, cwd } = await fixture(t);
+    capture(t, () => codexImage());
+    t.mock.method(NodeExecutionEnv.prototype, "renameFile", async () => ({ ok: false, error: { code: "unknown", message: "rename failed" } }));
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), {
+        message: "Could not save the image in the session's folder.",
+    });
+    assert.deepEqual(await readdir(join(cwd, "images")), []);
 });
 
 test("a Stop while the save checks a name ends the call and writes nothing", async (t) => {

@@ -4,11 +4,12 @@
  * your API key to the configured server. Each image is saved in the session's folder and shown in the chat.
  */
 import { Buffer } from "node:buffer";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Context, withAbortSignal } from "@earendil-works/chord/context";
+import { type Context, withAbortSignal, withoutAbortSignal } from "@earendil-works/chord/context";
 import { resizeImage } from "@earendil-works/pi-coding-agent";
 import { defineExtension, defineTool, section, type ToolExecutionApi } from "@earendil-works/pi-durable";
 import { arr, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -525,8 +526,8 @@ function untilStopped<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 function saveImage(env: Env, prompt: string, now: Date, bytes: Uint8Array, format: Format, context: Context, signal: AbortSignal): Promise<string> {
-    // Until the write starts, the call ends at once on Stop or at the deadline, and its turn is skipped. Once the write
-    // starts, the write's own result decides, so a file that was written is always reported.
+    // Until the write starts, Stop or the deadline skips the call's turn. After that, wait for the save's result so an
+    // image published by the final rename is always reported.
     const state = { writing: false };
     const turn = saving.then(() => saveFree(env, prompt, now, bytes, format, context, signal, state));
     saving = turn.catch(() => {});
@@ -553,14 +554,36 @@ async function saveFree(env: Env, prompt: string, now: Date, bytes: Uint8Array, 
         const aborted = abortError(signal);
         if (aborted) throw aborted;
         state.writing = true;
-        // From here the write decides: it is a stop only if the write itself says so.
-        const written = await env.writeFile(path, bytes, context);
-        if (!written.ok) {
-            throw written.error.code === "aborted" ? abortError(signal) ?? new Error(STOPPED) : new Error("Could not save the image in the session's folder.");
-        }
+        await publishImage(env, path, bytes, context, signal);
         return path;
     }
     throw new Error("Could not find a free file name in the images folder.");
+}
+
+async function publishImage(env: Env, path: string, bytes: Uint8Array, context: Context, signal: AbortSignal): Promise<void> {
+    // Runner writes can stop between chunks. Publish from a sibling only after the full write succeeds.
+    const temporary = `images/.openai-image-${randomUUID()}.tmp`;
+    let published = false;
+    try {
+        const written = await env.writeFile(temporary, bytes, context);
+        if (!written.ok) throw saveError(written.error.code, signal);
+        const stopped = abortError(signal);
+        if (stopped) throw stopped;
+        const renamed = await env.renameFile(temporary, path, context);
+        if (!renamed.ok) throw saveError(renamed.error.code, signal);
+        published = true;
+    } finally {
+        if (!published) {
+            // Attempt cleanup even after Stop, but do not wait indefinitely for an offline runner.
+            const cleanup = AbortSignal.timeout(2_000);
+            const cleanupContext = withAbortSignal(cleanup, withoutAbortSignal(context));
+            await untilStopped(env.remove(temporary, { force: true }, cleanupContext), cleanup).catch(() => {});
+        }
+    }
+}
+
+function saveError(code: string, signal: AbortSignal): Error {
+    return code === "aborted" ? abortError(signal) ?? new Error(STOPPED) : new Error("Could not save the image in the session's folder.");
 }
 
 /** The image for the chat model: within the size that Pi's `read` tool uses, or nothing when it cannot be made so. */
