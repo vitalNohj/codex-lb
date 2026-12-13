@@ -38,10 +38,12 @@ from app.core.openai.images import (
     is_supported_image_model,
     validate_image_request_parameters,
 )
+from app.core.openai.model_registry import UpstreamModel
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
+from app.modules.proxy.request_policy import resolve_wire_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -420,7 +422,7 @@ def resolve_image_relay_options(
             else f"The default relay model '{model}' does not accept input images. Set relay_model to one that does.",
             "relay_model",
         )
-    advertised = [level.effort.strip().lower() for level in metadata.supported_reasoning_levels] if metadata else []
+    advertised = _advertised_relay_efforts(metadata)
     if relay_reasoning_effort is None:
         effort = _DEFAULT_RELAY_REASONING_EFFORT[mode]
         if advertised and effort not in advertised:
@@ -438,6 +440,18 @@ def resolve_image_relay_options(
         )
     effort = _supported_relay_effort(model, effort, advertised, enforced=False)
     return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
+
+
+def _advertised_relay_efforts(metadata: UpstreamModel | None) -> list[str]:
+    """The relay model's listed efforts as wire values (``ultra`` is sent as ``max``), in catalog order."""
+    if metadata is None:
+        return []
+    efforts: list[str] = []
+    for level in metadata.supported_reasoning_levels:
+        effort = resolve_wire_reasoning_effort(level.effort.strip().lower())
+        if effort not in efforts:
+            efforts.append(effort)
+    return efforts
 
 
 def _supported_relay_effort(model: str, effort: str, advertised: list[str], *, enforced: bool) -> str:
@@ -467,7 +481,7 @@ def apply_enforced_relay_reasoning_effort(relay: ImageRelayOptions, enforced_eff
     not support is refused with a 400 rather than failing upstream.
     """
     metadata = host_model_metadata(relay.model)
-    advertised = [level.effort.strip().lower() for level in metadata.supported_reasoning_levels] if metadata else []
+    advertised = _advertised_relay_efforts(metadata)
     effort = _supported_relay_effort(relay.model, enforced_effort.strip().lower(), advertised, enforced=True)
     return ImageRelayOptions(prompt_mode=relay.prompt_mode, model=relay.model, reasoning_effort=effort)
 

@@ -304,6 +304,19 @@ class TestResolveImageRelayOptions:
         assert _relay(relay_reasoning_effort="minimal").reasoning_effort == "low"
 
     @pytest.mark.asyncio
+    async def test_catalog_ultra_counts_as_its_wire_value_max(self) -> None:
+        await _serve(
+            _catalog_model("gpt-6-luna", efforts=("low", "medium", "high", "xhigh", "ultra")),
+            _catalog_model("gpt-5.5", efforts=("low", "medium", "high", "xhigh")),
+        )
+        assert _relay(relay_reasoning_effort="max").reasoning_effort == "max"
+        relay = images_service.apply_enforced_relay_reasoning_effort(_relay(), "max")
+        assert relay.reasoning_effort == "max"
+        with pytest.raises(ClientPayloadError) as exc_info:
+            images_service.apply_enforced_relay_reasoning_effort(_relay(relay_model="gpt-5.5"), "max")
+        assert "The API key enforces reasoning effort 'max'" in str(exc_info.value)
+
+    @pytest.mark.asyncio
     async def test_default_relay_for_edits_skips_text_only_candidates(self) -> None:
         await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-luna"))
         assert _relay().model == "gpt-6-luna"

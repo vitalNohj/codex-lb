@@ -30,7 +30,8 @@ modalities. Any other value MUST be refused and MUST NOT be replaced by another
 model.
 
 `relay_reasoning_effort` MUST be one of `none`, `minimal`, `low`, `medium`,
-`high`, `xhigh`, or `max` (case-insensitive). When the registry lists the
+`high`, `xhigh`, or `max` (case-insensitive). Listed efforts MUST be compared
+as wire values (a listed `ultra` counts as `max`). When the registry lists the
 relay model's efforts, an explicit value other than `none` and `minimal` MUST
 be one of them. `minimal` MUST become the lowest listed effort by effort rank
 (`low` < `medium` < `high` < `xhigh` < `max`), whatever the catalog order.
