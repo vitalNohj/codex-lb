@@ -49,7 +49,13 @@ def resolve_default_image_relay_model(*, require_image_input: bool = False) -> s
         if not is_served_host_model(slug):
             continue
         metadata = host_model_metadata(slug)
-        if require_image_input and metadata is not None and "image" not in metadata.input_modalities:
+        # An empty modality list means unknown (the catalog omitted it), not text-only.
+        if (
+            require_image_input
+            and metadata is not None
+            and metadata.input_modalities
+            and "image" not in metadata.input_modalities
+        ):
             continue
         return slug
     return _HOST_MODEL_CANDIDATES[0]

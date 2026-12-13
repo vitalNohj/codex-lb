@@ -407,7 +407,13 @@ def resolve_image_relay_options(
 
     metadata = host_model_metadata(model)
     # The default skips text-only candidates, but its last resort can still be one.
-    if has_input_images and metadata is not None and "image" not in metadata.input_modalities:
+    # An empty modality list means unknown (the catalog omitted it), not text-only.
+    if (
+        has_input_images
+        and metadata is not None
+        and metadata.input_modalities
+        and "image" not in metadata.input_modalities
+    ):
         raise _relay_invalid(
             f"relay_model '{model}' does not accept input images."
             if relay_model is not None

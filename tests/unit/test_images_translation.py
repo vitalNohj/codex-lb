@@ -310,6 +310,12 @@ class TestResolveImageRelayOptions:
         assert _relay(has_input_images=True).model == "gpt-5.6-luna"
 
     @pytest.mark.asyncio
+    async def test_unknown_modalities_do_not_block_edits(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", modalities=()), _catalog_model("gpt-6-sol", modalities=()))
+        assert _relay(has_input_images=True).model == "gpt-6-luna"
+        assert _relay(relay_model="gpt-6-sol", has_input_images=True).model == "gpt-6-sol"
+
+    @pytest.mark.asyncio
     async def test_edit_refuses_a_text_only_last_resort_relay(self) -> None:
         await _serve(_catalog_model("gpt-5.6-luna", modalities=("text",)))
         assert _relay().model == "gpt-5.6-luna"

@@ -22,7 +22,8 @@ When `relay_model` is omitted, the relay model MUST be `gpt-6-luna` if the
 registry gives it nonempty plan visibility without suppression, and otherwise
 the internal host selection order. For an edit, a default candidate whose
 registry input modalities omit `image` MUST be skipped, and an edit whose
-resulting relay still omits `image` MUST be refused. An explicit `relay_model` MUST be a
+resulting relay still omits `image` MUST be refused. An empty or missing
+modality list means unknown and MUST NOT block an edit. An explicit `relay_model` MUST be a
 subscription model with nonempty registry plan visibility and no suppression;
 an edit relay MUST also accept image input when the registry lists its input
 modalities. Any other value MUST be refused and MUST NOT be replaced by another
