@@ -436,6 +436,12 @@ def resolve_image_relay_options(
             f"Expected one of: {', '.join(IMAGE_RELAY_REASONING_EFFORTS)}.",
             "relay_reasoning_effort",
         )
+    effort = _supported_relay_effort(model, effort, advertised, enforced=False)
+    return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
+
+
+def _supported_relay_effort(model: str, effort: str, advertised: list[str], *, enforced: bool) -> str:
+    """Map ``minimal`` to the lowest advertised effort and refuse one the relay does not list."""
     if effort == "minimal":
         # The lowest advertised effort by rank, whatever order the catalog lists.
         ranked = sorted(
@@ -444,12 +450,26 @@ def resolve_image_relay_options(
         )
         effort = ranked[0] if ranked else "low"
     if advertised and effort not in advertised and effort != "none":
-        raise _relay_invalid(
-            f"relay_model '{model}' does not support relay_reasoning_effort '{effort}'. "
-            f"Supported values: {', '.join(advertised)}.",
-            "relay_reasoning_effort",
+        cause = (
+            f"The API key enforces reasoning effort '{effort}', which relay_model '{model}' does not support."
+            if enforced
+            else f"relay_model '{model}' does not support relay_reasoning_effort '{effort}'."
         )
-    return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
+        raise _relay_invalid(f"{cause} Supported values: {', '.join(advertised)}.", "relay_reasoning_effort")
+    return effort
+
+
+def apply_enforced_relay_reasoning_effort(relay: ImageRelayOptions, enforced_effort: str) -> ImageRelayOptions:
+    """Replace the relay effort with one an API key enforces, after the same checks as a caller's effort.
+
+    The Responses routes send an enforced effort as is. The Images relay is a
+    model the caller may not have chosen, so an enforced effort that it does
+    not support is refused with a 400 rather than failing upstream.
+    """
+    metadata = host_model_metadata(relay.model)
+    advertised = [level.effort.strip().lower() for level in metadata.supported_reasoning_levels] if metadata else []
+    effort = _supported_relay_effort(relay.model, enforced_effort.strip().lower(), advertised, enforced=True)
+    return ImageRelayOptions(prompt_mode=relay.prompt_mode, model=relay.model, reasoning_effort=effort)
 
 
 def validate_generations_payload(payload: V1ImagesGenerationsRequest) -> V1ImagesGenerationsRequest:

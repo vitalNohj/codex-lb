@@ -37,7 +37,9 @@ be one of them. `minimal` MUST become the lowest listed effort by effort rank
 When omitted, the effort MUST be `low` for `verbatim` and `medium` for
 `rewrite`, or the model's default effort when it does not list that value.
 A reasoning effort that the API key or a matching limit rule enforces MUST
-replace the resolved effort. The internal Responses request MUST carry the
+replace the resolved effort, after the same support check as an explicit
+`relay_reasoning_effort`: one the relay model does not list MUST return HTTP
+400 with `param` `relay_reasoning_effort` that names the enforced effort. The internal Responses request MUST carry the
 resulting effort as `reasoning.effort`.
 
 An invalid field MUST return HTTP 400 with an `invalid_request_error`
@@ -78,3 +80,8 @@ remain internal and are not checked against those allowlists.
 
 - **WHEN** a key that enforces reasoning effort `low` sends `relay_reasoning_effort=xhigh`
 - **THEN** the internal request carries `reasoning.effort` `low`
+
+#### Scenario: Enforced effort that the relay model does not support
+
+- **WHEN** a key that enforces reasoning effort `max` sends a `relay_model` that does not list `max`
+- **THEN** the route returns HTTP 400 with `param` `relay_reasoning_effort` and sends nothing upstream

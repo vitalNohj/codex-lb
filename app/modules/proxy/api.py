@@ -3973,7 +3973,8 @@ def _resolve_image_relay(
     cannot reach another model through the Images relay. Defaults are
     internal and stay exempt, as the host model always was. A reasoning
     effort that the key or a matching limit rule enforces replaces the relay
-    effort, as it replaces the client effort on the Responses routes.
+    effort, as it replaces the client effort on the Responses routes; one the
+    relay model does not list is refused with a 400 before dispatch.
     """
     try:
         relay = images_service_module.resolve_image_relay_options(
@@ -4008,9 +4009,20 @@ def _resolve_image_relay(
             started_at=started_at,
         )
         raise
-    if enforced_effort is not None:
-        relay = replace(relay, reasoning_effort=enforced_effort)
-    return relay
+    if enforced_effort is None:
+        return relay
+    try:
+        return images_service_module.apply_enforced_relay_reasoning_effort(relay, enforced_effort)
+    except ClientPayloadError as exc:
+        record_images_route_observability(
+            route=route,
+            model=payload.model,
+            stream=stream,
+            status=400,
+            outcome="invalid_request",
+            started_at=started_at,
+        )
+        return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
 
 
 async def _proxy_images_generation_request(

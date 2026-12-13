@@ -2363,3 +2363,44 @@ async def test_images_relay_uses_the_api_key_enforced_reasoning_effort(async_cli
     assert default.status_code == 200, default.text
     assert [payload.reasoning.effort for payload in captured] == ["low", "low"]
     assert [payload.model for payload in captured] == ["gpt-6-luna", "gpt-6-luna"]
+
+
+@pytest.mark.asyncio
+async def test_images_relay_refuses_an_enforced_effort_the_relay_does_not_support(async_client, monkeypatch, caplog):
+    await _import_account(async_client, "acc_relay_enforced_max", "relay-enforced-max@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+    await _enable_api_key_auth(async_client)
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "pinned-max", "enforcedReasoningEffort": "max"},
+    )
+    assert created.status_code == 200, created.text
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+
+    with caplog.at_level(logging.INFO, logger="app.modules.proxy.api"):
+        refused = await async_client.post(
+            "/v1/images/generations",
+            headers=headers,
+            json={"model": "gpt-image-2", "prompt": "fox", "relay_model": "gpt-5.5"},
+        )
+    supported = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox"},
+    )
+
+    assert refused.status_code == 400
+    error = refused.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == "relay_reasoning_effort"
+    message = "The API key enforces reasoning effort 'max', which relay_model 'gpt-5.5' does not support"
+    assert message in error["message"]
+    assert (
+        "images_route_complete route=generations model=gpt-image-2 stream=false status=400 outcome=invalid_request"
+        in caplog.text
+    )
+    assert supported.status_code == 200, supported.text
+    assert len(captured) == 1
+    assert (captured[0].model, captured[0].reasoning.effort) == ("gpt-6-luna", "max")
