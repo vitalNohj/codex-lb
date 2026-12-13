@@ -112,6 +112,9 @@ def test_multipart_request_body_schemas_remain_semantically_identical() -> None:
         "partial_images": "Partial Images",
         "stream": "Stream",
         "input_fidelity": "Input Fidelity",
+        "prompt_mode": "Prompt Mode",
+        "relay_model": "Relay Model",
+        "relay_reasoning_effort": "Relay Reasoning Effort",
         "user": "User",
     }
     image_properties = {field: _nullable_string(title) for field, title in optional_image_fields.items()}

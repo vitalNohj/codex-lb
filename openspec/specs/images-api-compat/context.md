@@ -102,3 +102,24 @@ they default to Luna. For example, a stale catalog still advertising both now
 selects Luna rather than the withdrawn host reported in #2134. Visibility does
 not establish account entitlement. Existing errors are preserved; no host retry
 is performed. Public image models and explicit account-probe models are unchanged.
+
+## Relay prompt modes
+
+The internal Responses model that calls `image_generation` is the relay. By
+default it mirrors the caller's prompt (`prompt_mode=verbatim`), which keeps
+the prompt under the caller's control. `prompt_mode=rewrite` lets the relay
+study the input images and expand a short request into a full prompt first,
+the way ChatGPT does; the image model's `revised_prompt` shows the result.
+Rewrite defaults to `medium` reasoning because it has real work to do;
+verbatim defaults to `low` because it only copies text.
+
+The default relay is `gpt-6-luna` when the catalog serves it, because it is
+the current fast model. An explicit `relay_model` is never swapped for
+another model: a typo must fail loudly instead of silently drawing with a
+different relay. For example:
+
+```json
+{"model": "gpt-image-2", "prompt": "a fox", "prompt_mode": "rewrite", "relay_model": "gpt-6-sol", "relay_reasoning_effort": "high"}
+```
+
+See [spec.md](spec.md) for the requirement.

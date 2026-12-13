@@ -2100,3 +2100,235 @@ async def test_image_routes_handoff_captured_usage_exactly_once(
     assert handoff["input_tokens"] == 3
     assert handoff["output_tokens"] == 4
     assert handoff["cached_input_tokens"] is None
+
+
+# ---------------------------------------------------------------------------
+# Relay options: prompt_mode, relay_model, relay_reasoning_effort
+# ---------------------------------------------------------------------------
+
+
+def _relay_catalog_model(slug: str, efforts: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")):
+    from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
+
+    return UpstreamModel(
+        slug=slug,
+        display_name=slug,
+        description=slug,
+        context_window=128000,
+        input_modalities=("text", "image"),
+        supported_reasoning_levels=tuple(ReasoningLevel(effort=effort, description=effort) for effort in efforts),
+        default_reasoning_level="medium",
+        supports_reasoning_summaries=False,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=False,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version=None,
+        priority=0,
+        available_in_plans=frozenset({"plus"}),
+    )
+
+
+async def _serve_relay_models() -> None:
+    from app.core.openai.model_registry import get_model_registry
+
+    await get_model_registry().update(
+        {
+            "plus": [
+                _relay_catalog_model("gpt-6-luna"),
+                _relay_catalog_model("gpt-6-sol"),
+                _relay_catalog_model("gpt-5.5", ("low", "medium", "high", "xhigh")),
+            ]
+        }
+    )
+
+
+def _capture_relay_stream(monkeypatch: pytest.MonkeyPatch, captured: list[Any]) -> None:
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del headers, access_token, account_id, base_url, raise_for_status, kwargs
+        captured.append(payload)
+        yield _sse(
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "image_generation_call",
+                    "id": "ig_relay",
+                    "status": "completed",
+                    "result": "RELAY_B64",
+                    "revised_prompt": "a detailed fox in fresh snow at dawn",
+                },
+            }
+        )
+        yield _sse({"type": "response.completed", "response": {"id": "resp_relay"}})
+
+    async def fake_ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
+
+
+@pytest.mark.asyncio
+async def test_images_generations_default_relay_is_verbatim_gpt_6_luna_low(async_client, monkeypatch):
+    await _import_account(async_client, "acc_relay_default", "relay-default@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+
+    response = await async_client.post("/v1/images/generations", json={"model": "gpt-image-2", "prompt": "fox"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"] == [
+        {"b64_json": "RELAY_B64", "revised_prompt": "a detailed fox in fresh snow at dawn"}
+    ]
+    payload = captured[0]
+    assert payload.model == "gpt-6-luna"
+    assert payload.reasoning.effort == "low"
+    assert "Mirror the user's request verbatim" in payload.instructions
+
+
+@pytest.mark.asyncio
+async def test_images_generations_rewrite_with_chosen_relay(async_client, monkeypatch):
+    await _import_account(async_client, "acc_relay_rewrite", "relay-rewrite@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+
+    response = await async_client.post(
+        "/v1/images/generations",
+        json={
+            "model": "gpt-image-2",
+            "prompt": "fox",
+            "prompt_mode": "rewrite",
+            "relay_model": "gpt-6-sol",
+            "relay_reasoning_effort": "high",
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"][0]["revised_prompt"] == "a detailed fox in fresh snow at dawn"
+    payload = captured[0]
+    assert payload.model == "gpt-6-sol"
+    assert payload.reasoning.effort == "high"
+    assert "Rewrite the request into one complete, detailed image prompt" in payload.instructions
+    assert payload.tool_choice == {"type": "image_generation"}
+
+
+@pytest.mark.asyncio
+async def test_images_edits_multipart_and_codex_alias_accept_relay_fields(async_client, monkeypatch):
+    await _import_account(async_client, "acc_relay_edit", "relay-edit@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+    image_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+    multipart = await async_client.post(
+        "/v1/images/edits",
+        data={"model": "gpt-image-2", "prompt": "add a hat", "prompt_mode": "rewrite", "relay_model": "gpt-5.5"},
+        files={"image": ("source.png", image_bytes, "image/png")},
+    )
+    alias = await async_client.post(
+        "/backend-api/codex/images/edits",
+        json={
+            "model": "gpt-image-2",
+            "prompt": "add a hat",
+            "relay_reasoning_effort": "xhigh",
+            "images": [{"image_url": "data:image/png;base64," + base64.b64encode(image_bytes).decode()}],
+        },
+    )
+
+    assert multipart.status_code == 200, multipart.text
+    assert alias.status_code == 200, alias.text
+    assert (captured[0].model, captured[0].reasoning.effort) == ("gpt-5.5", "medium")
+    assert "Study the user's request and every attached input image" in captured[0].instructions
+    assert (captured[1].model, captured[1].reasoning.effort) == ("gpt-6-luna", "xhigh")
+    assert "Mirror the user's request verbatim" in captured[1].instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fields", "param"),
+    [
+        ({"prompt_mode": "expand"}, "prompt_mode"),
+        ({"relay_model": "gpt-9-unknown"}, "relay_model"),
+        ({"relay_reasoning_effort": "turbo"}, "relay_reasoning_effort"),
+        ({"relay_model": "gpt-5.5", "relay_reasoning_effort": "max"}, "relay_reasoning_effort"),
+    ],
+)
+async def test_images_generations_invalid_relay_fields_return_400(async_client, monkeypatch, caplog, fields, param):
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+
+    with caplog.at_level(logging.INFO, logger="app.modules.proxy.api"):
+        response = await async_client.post(
+            "/v1/images/generations",
+            json={"model": "gpt-image-2", "prompt": "fox", **fields},
+        )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request_error"
+    assert error["param"] == param
+    assert captured == []
+    assert (
+        "images_route_complete route=generations model=gpt-image-2 stream=false status=400 outcome=invalid_request"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_images_edits_invalid_relay_field_returns_400(async_client):
+    response = await async_client.post(
+        "/v1/images/edits",
+        data={"model": "gpt-image-2", "prompt": "add a hat", "relay_model": "gpt-9-unknown"},
+        files={"image": ("source.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png")},
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "relay_model"
+
+
+@pytest.mark.asyncio
+async def test_images_explicit_relay_fields_respect_api_key_allowlists(async_client, monkeypatch):
+    await _import_account(async_client, "acc_relay_key", "relay-key@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+    await _enable_api_key_auth(async_client)
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "images-only",
+            "allowedModels": ["gpt-image-2"],
+            "allowedReasoningEfforts": ["low"],
+        },
+    )
+    assert created.status_code == 200, created.text
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+
+    blocked_model = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox", "relay_model": "gpt-6-sol"},
+    )
+    blocked_effort = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox", "relay_reasoning_effort": "high"},
+    )
+    default_relay = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox", "prompt_mode": "rewrite"},
+    )
+
+    assert blocked_model.status_code == 403
+    assert blocked_model.json()["error"]["code"] == "model_not_allowed"
+    assert blocked_effort.status_code == 403
+    assert blocked_effort.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    # Defaults stay internal: the key needs no grant for the relay model.
+    assert default_relay.status_code == 200, default_relay.text
+    assert len(captured) == 1
+    assert captured[0].model == "gpt-6-luna"
