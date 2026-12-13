@@ -20,7 +20,8 @@ model's `revised_prompt` as before.
 
 When `relay_model` is omitted, the relay model MUST be `gpt-6-luna` if the
 registry gives it nonempty plan visibility without suppression, and otherwise
-the internal host selection order. An explicit `relay_model` MUST be a
+the internal host selection order. For an edit, a default candidate whose
+registry input modalities omit `image` MUST be skipped. An explicit `relay_model` MUST be a
 subscription model with nonempty registry plan visibility and no suppression;
 an edit relay MUST also accept image input when the registry lists its input
 modalities. Any other value MUST be refused and MUST NOT be replaced by another
@@ -29,11 +30,13 @@ model.
 `relay_reasoning_effort` MUST be one of `none`, `minimal`, `low`, `medium`,
 `high`, `xhigh`, or `max` (case-insensitive). When the registry lists the
 relay model's efforts, an explicit value other than `none` and `minimal` MUST
-be one of them. `minimal` MUST become the relay model's lowest listed effort.
+be one of them. `minimal` MUST become the lowest listed effort by effort rank
+(`low` < `medium` < `high` < `xhigh` < `max`), whatever the catalog order.
 When omitted, the effort MUST be `low` for `verbatim` and `medium` for
 `rewrite`, or the model's default effort when it does not list that value.
-The internal Responses request MUST carry the resolved effort as
-`reasoning.effort`.
+A reasoning effort that the API key or a matching limit rule enforces MUST
+replace the resolved effort. The internal Responses request MUST carry the
+resulting effort as `reasoning.effort`.
 
 An invalid field MUST return HTTP 400 with an `invalid_request_error`
 envelope whose `param` names the field, before any upstream request. An
@@ -68,3 +71,8 @@ remain internal and are not checked against those allowlists.
 - **WHEN** a key that allows only `gpt-image-2` sends an explicit `relay_model` outside its allowlist
 - **THEN** the route returns HTTP 403 `model_not_allowed`
 - **AND** the same key without `relay_model` still uses the default relay
+
+#### Scenario: API key with an enforced reasoning effort
+
+- **WHEN** a key that enforces reasoning effort `low` sends `relay_reasoning_effort=xhigh`
+- **THEN** the internal request carries `reasoning.effort` `low`

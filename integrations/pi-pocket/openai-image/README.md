@@ -87,9 +87,11 @@ A call that omits one uses the matching setting in the extension's settings:
 | **Relay model** | Empty | Empty uses `gpt-6-luna`, or `gpt-5.6-luna` then `gpt-5.5` when it is not available. |
 | **Relay thinking** | Auto | Auto uses `low` for word for word and `medium` for rewrite first. |
 
-With the ChatGPT sign-in, the relay model must be in Pi's ChatGPT model list,
-and the thinking level must be one that the model supports. Otherwise the
-call fails before it sends anything. With an image server, the extension
+With the ChatGPT sign-in, a chosen relay model must be in Pi's ChatGPT model
+list, and a chosen thinking level must be one that Pi says the model supports.
+Otherwise the call fails before it sends anything. Auto thinking uses the
+nearest level the model supports. A blank `relay_model` in a call fails; a
+blank **Relay model** setting means the default. With an image server, the extension
 sends only the options that differ from the defaults, as `prompt_mode`,
 `relay_model`, and `relay_reasoning_effort`. Codex LB checks them and refuses
 an unknown model. The OpenAI API and other servers do not accept these

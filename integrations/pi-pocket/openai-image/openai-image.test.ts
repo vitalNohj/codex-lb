@@ -11,7 +11,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PromptInput, ToolExecutionApi, ToolRegistration } from "@earendil-works/pi-durable";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import type { Host, Web } from "./_pocket.d.ts";
-import createOpenAiImage, { imageFileName, remoteSessions, sizeProblem } from "./openai-image.ts";
+import createOpenAiImage, { codexRelay, imageFileName, remoteSessions, sizeProblem } from "./openai-image.ts";
 
 const CODEX_URL = "https://chatgpt.com/backend-api/codex/responses";
 const SERVER_URL = "https://images.example/v1";
@@ -23,10 +23,14 @@ const LOGIN = { source: "OAuth", auth: { apiKey: TOKEN } };
 const NOW = Date.UTC(2026, 11, 9, 18, 30, 5);
 const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the image_generation tool exactly once and return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into the tool's prompt argument.";
 // Pi's ChatGPT models in the tests. The first Codex LB default, gpt-6-luna, is missing, so the default relay is gpt-5.6-luna.
+// The thinking maps are Pi's own for these models.
 const CODEX_MODELS: Record<string, object> = {
-    "gpt-5.6-luna": { id: "gpt-5.6-luna" },
-    "gpt-6-sol": { id: "gpt-6-sol", thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
-    "gpt-6-astra": { id: "gpt-6-astra", thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+    "gpt-5.6-luna": { id: "gpt-5.6-luna", reasoning: true, thinkingLevelMap: { xhigh: "xhigh", max: "max", minimal: "low" } },
+    "gpt-6-sol": { id: "gpt-6-sol", reasoning: true, thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+    "gpt-6-astra": { id: "gpt-6-astra", reasoning: true, thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+    plain: { id: "plain", reasoning: true },
+    "medium-only": { id: "medium-only", reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: null, high: null } },
+    "no-reasoning": { id: "no-reasoning", reasoning: false },
 };
 const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
 
@@ -319,12 +323,22 @@ test("the ChatGPT sign-in uses the relay of the call, then the settings", async 
     assert.deepEqual(await body({ prompt_mode: "rewrite" }), { model: "gpt-5.6-luna", rewrite: true, reasoning: { effort: "medium" } });
     // A model that refuses "none" still takes the other levels.
     assert.deepEqual(await body({ relay_model: "gpt-6-astra", relay_thinking: "low" }), { model: "gpt-6-astra", rewrite: false, reasoning: { effort: "low" } });
+    // Without a map entry, Pi's rules apply: "minimal" is never sent, "none" goes as is, and xhigh needs an entry.
+    assert.deepEqual(await body({ relay_model: "gpt-5.6-luna", relay_thinking: "minimal" }), { model: "gpt-5.6-luna", rewrite: false, reasoning: { effort: "low" } });
+    assert.deepEqual(await body({ relay_model: "gpt-5.6-luna", relay_thinking: "none" }), { model: "gpt-5.6-luna", rewrite: false, reasoning: { effort: "none" } });
+    assert.deepEqual(await body({ relay_model: "plain", relay_thinking: "medium" }), { model: "plain", rewrite: false, reasoning: { effort: "medium" } });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "plain", relay_thinking: "xhigh" }),
+        { message: "The relay model plain does not support the thinking level xhigh." });
+    // Automatic thinking that the model refuses becomes its nearest level, and a model without reasoning gets none.
+    assert.deepEqual(await body({ relay_model: "medium-only" }), { model: "medium-only", rewrite: false, reasoning: { effort: "medium" } });
+    assert.deepEqual(await body({ relay_model: "no-reasoning" }), { model: "no-reasoning", rewrite: false, reasoning: undefined });
 
     const sent = fetch.mock.callCount();
     await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-9-unknown" }),
         { message: 'Pi\'s ChatGPT model list has no relay model "gpt-9-unknown". Choose another relay model.' });
     await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-6-astra", relay_thinking: "none" }),
         { message: "The relay model gpt-6-astra does not support the thinking level none." });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "  " }), { message: "Enter a nonblank relay_model, or leave it out." });
     assert.equal(fetch.mock.callCount(), sent);
 });
 
@@ -385,6 +399,14 @@ test("generates and edits through a configured image server with its API key", a
     assert.deepEqual(authCalls, []);
 });
 
+test("keeps gpt-5.6-luna as the relay when Pi lists no default relay", () => {
+    const none = { getModel: () => undefined } as unknown as ToolExecutionApi["models"];
+    assert.deepEqual(codexRelay(none, { mode: "verbatim" }), { model: "gpt-5.6-luna", effort: "low" });
+    assert.deepEqual(codexRelay(none, { mode: "rewrite" }), { model: "gpt-5.6-luna", effort: "medium" });
+    assert.deepEqual(codexRelay(none, { mode: "verbatim", thinking: "minimal" }), { model: "gpt-5.6-luna", effort: "low" });
+    assert.throws(() => codexRelay(none, { mode: "verbatim", model: "gpt-6-luna" }), /no relay model "gpt-6-luna"/);
+});
+
 test("sends the relay of the call or the settings to the image server", async (t) => {
     const settings: Record<string, string> = { serverUrl: SERVER_URL, apiKey: SERVER_KEY, promptMode: "rewrite", relayThinking: "medium" };
     const { call, cwd } = await fixture(t, settings);
@@ -415,6 +437,26 @@ test("explains a server that refuses the relay options", async (t) => {
     });
     reply = () => Response.json({ error: { code: "invalid_api_key" } }, { status: 403 });
     await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "The image server refused the API key. Check OpenAI Image settings." });
+
+    // A 403 whose body never ends gives the plain refusal after the short read limit, not the 10-minute timeout.
+    const stalled = () => new Response(new ReadableStream({ start: (controller) => controller.enqueue(new TextEncoder().encode('{"error":')) }), { status: 403 });
+    reply = stalled;
+    const timeout = AbortSignal.timeout;
+    const limits: number[] = [];
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+        limits.push(ms);
+        return ms === 5_000 ? AbortSignal.abort(new DOMException("timed out", "TimeoutError")) : timeout(ms);
+    });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "The image server refused the API key. Check OpenAI Image settings." });
+    assert.ok(limits.includes(5_000));
+    t.mock.restoreAll();
+});
+
+test("reports a ChatGPT 403 at once without reading its body", { timeout: 10_000 }, async (t) => {
+    const { call } = await fixture(t);
+    // The body never arrives: a send that waited for it would hang until the test timeout.
+    capture(t, () => new Response(new ReadableStream({ pull: () => new Promise(() => {}) }), { status: 403 }));
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: /^Could not use the ChatGPT sign-in\. Sign in again/ });
 });
 
 test("validates the options like Codex LB before it sends anything", async (t) => {

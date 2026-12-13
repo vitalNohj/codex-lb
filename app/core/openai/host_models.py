@@ -38,8 +38,18 @@ def resolve_default_host_model() -> str:
     return _HOST_MODEL_CANDIDATES[0]
 
 
-def resolve_default_image_relay_model() -> str:
-    """``gpt-6-luna`` when the catalog serves it, else the default host order."""
-    if is_served_host_model(DEFAULT_IMAGE_RELAY_MODEL):
-        return DEFAULT_IMAGE_RELAY_MODEL
-    return resolve_default_host_model()
+def resolve_default_image_relay_model(*, require_image_input: bool = False) -> str:
+    """The first served model of ``gpt-6-luna``, then the default host order.
+
+    With ``require_image_input``, a candidate whose catalog entry lists no
+    ``image`` input modality is skipped. If no candidate qualifies, the
+    result is ``gpt-5.6-luna``, as for :func:`resolve_default_host_model`.
+    """
+    for slug in (DEFAULT_IMAGE_RELAY_MODEL, *_HOST_MODEL_CANDIDATES):
+        if not is_served_host_model(slug):
+            continue
+        metadata = host_model_metadata(slug)
+        if require_image_input and metadata is not None and "image" not in metadata.input_modalities:
+            continue
+        return slug
+    return _HOST_MODEL_CANDIDATES[0]

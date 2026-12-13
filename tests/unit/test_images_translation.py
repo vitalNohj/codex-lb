@@ -298,6 +298,17 @@ class TestResolveImageRelayOptions:
         assert _relay(relay_reasoning_effort="minimal").reasoning_effort == "medium"
         assert _relay(relay_reasoning_effort="none").reasoning_effort == "none"
 
+    @pytest.mark.asyncio
+    async def test_minimal_uses_effort_rank_not_catalog_order(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("high", "xhigh", "low", "medium")))
+        assert _relay(relay_reasoning_effort="minimal").reasoning_effort == "low"
+
+    @pytest.mark.asyncio
+    async def test_default_relay_for_edits_skips_text_only_candidates(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-luna"))
+        assert _relay().model == "gpt-6-luna"
+        assert _relay(has_input_images=True).model == "gpt-5.6-luna"
+
     @pytest.mark.parametrize(
         ("fields", "param", "message"),
         [

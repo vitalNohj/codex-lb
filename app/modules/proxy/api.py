@@ -415,6 +415,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    enforced_wire_reasoning_effort,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -3970,7 +3971,9 @@ def _resolve_image_relay(
     An explicit ``relay_model`` or ``relay_reasoning_effort`` must also pass
     the API key's model and reasoning-effort allowlists, so a restricted key
     cannot reach another model through the Images relay. Defaults are
-    internal and stay exempt, as the host model always was.
+    internal and stay exempt, as the host model always was. A reasoning
+    effort that the key or a matching limit rule enforces replaces the relay
+    effort, as it replaces the client effort on the Responses routes.
     """
     try:
         relay = images_service_module.resolve_image_relay_options(
@@ -3994,6 +3997,7 @@ def _resolve_image_relay(
             validate_model_access(api_key, relay.model)
         if payload.relay_reasoning_effort is not None:
             validate_reasoning_effort_access(api_key, relay.reasoning_effort)
+        enforced_effort = enforced_wire_reasoning_effort(api_key, relay.model)
     except (ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed) as exc:
         record_images_route_observability(
             route=route,
@@ -4004,6 +4008,8 @@ def _resolve_image_relay(
             started_at=started_at,
         )
         raise
+    if enforced_effort is not None:
+        relay = replace(relay, reasoning_effort=enforced_effort)
     return relay
 
 

@@ -2332,3 +2332,34 @@ async def test_images_explicit_relay_fields_respect_api_key_allowlists(async_cli
     assert default_relay.status_code == 200, default_relay.text
     assert len(captured) == 1
     assert captured[0].model == "gpt-6-luna"
+
+
+@pytest.mark.asyncio
+async def test_images_relay_uses_the_api_key_enforced_reasoning_effort(async_client, monkeypatch):
+    await _import_account(async_client, "acc_relay_enforced", "relay-enforced@example.com")
+    await _serve_relay_models()
+    captured: list[Any] = []
+    _capture_relay_stream(monkeypatch, captured)
+    await _enable_api_key_auth(async_client)
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "pinned-effort", "enforcedReasoningEffort": "low"},
+    )
+    assert created.status_code == 200, created.text
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+
+    explicit = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox", "relay_reasoning_effort": "xhigh"},
+    )
+    default = await async_client.post(
+        "/v1/images/generations",
+        headers=headers,
+        json={"model": "gpt-image-2", "prompt": "fox", "prompt_mode": "rewrite"},
+    )
+
+    assert explicit.status_code == 200, explicit.text
+    assert default.status_code == 200, default.text
+    assert [payload.reasoning.effort for payload in captured] == ["low", "low"]
+    assert [payload.model for payload in captured] == ["gpt-6-luna", "gpt-6-luna"]

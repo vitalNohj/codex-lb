@@ -79,6 +79,9 @@ DEFAULT_IMAGE_PROMPT_MODE: Final[str] = "verbatim"
 #: ``normalize_unsupported_reasoning_effort``). ``none`` goes upstream as is;
 #: a model that refuses it fails with the upstream's error.
 IMAGE_RELAY_REASONING_EFFORTS: Final[tuple[str, ...]] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_RELAY_EFFORT_RANK: Final[Mapping[str, int]] = {
+    effort: rank for rank, effort in enumerate(IMAGE_RELAY_REASONING_EFFORTS)
+}
 
 #: Relay reasoning effort when the caller sends none: low to mirror a prompt,
 #: medium to rewrite one.
@@ -391,7 +394,7 @@ def resolve_image_relay_options(
         )
 
     if relay_model is None:
-        model = resolve_default_image_relay_model()
+        model = resolve_default_image_relay_model(require_image_input=has_input_images)
     else:
         requested_model = relay_model.strip()
         if not requested_model or not is_served_host_model(requested_model):
@@ -425,7 +428,12 @@ def resolve_image_relay_options(
             "relay_reasoning_effort",
         )
     if effort == "minimal":
-        effort = next((level for level in advertised if level != "minimal"), "low")
+        # The lowest advertised effort by rank, whatever order the catalog lists.
+        ranked = sorted(
+            (level for level in advertised if level in _RELAY_EFFORT_RANK and level not in ("none", "minimal")),
+            key=_RELAY_EFFORT_RANK.__getitem__,
+        )
+        effort = ranked[0] if ranked else "low"
     if advertised and effort not in advertised and effort != "none":
         raise _relay_invalid(
             f"relay_model '{model}' does not support relay_reasoning_effort '{effort}'. "
