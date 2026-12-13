@@ -427,7 +427,11 @@ def resolve_image_relay_options(
         effort = _DEFAULT_RELAY_REASONING_EFFORT[mode]
         if advertised and effort not in advertised:
             # A default never fails the request: use the model's own default.
-            default_level = (metadata.default_reasoning_level or "").strip().lower() if metadata else ""
+            default_level = (
+                resolve_wire_reasoning_effort((metadata.default_reasoning_level or "").strip().lower())
+                if metadata
+                else ""
+            )
             effort = default_level if default_level in advertised else advertised[0]
         return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
 

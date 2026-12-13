@@ -317,6 +317,11 @@ class TestResolveImageRelayOptions:
         assert "The API key enforces reasoning effort 'max'" in str(exc_info.value)
 
     @pytest.mark.asyncio
+    async def test_catalog_default_ultra_counts_as_max(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("high", "ultra"), default_effort="ultra"))
+        assert _relay().reasoning_effort == "max"
+
+    @pytest.mark.asyncio
     async def test_default_relay_for_edits_skips_text_only_candidates(self) -> None:
         await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-luna"))
         assert _relay().model == "gpt-6-luna"
