@@ -404,13 +404,16 @@ def resolve_image_relay_options(
             )
         metadata = host_model_metadata(requested_model)
         model = metadata.slug if metadata is not None else requested_model
-        if has_input_images and metadata is not None and "image" not in metadata.input_modalities:
-            raise _relay_invalid(
-                f"relay_model '{model}' does not accept input images.",
-                "relay_model",
-            )
 
     metadata = host_model_metadata(model)
+    # The default skips text-only candidates, but its last resort can still be one.
+    if has_input_images and metadata is not None and "image" not in metadata.input_modalities:
+        raise _relay_invalid(
+            f"relay_model '{model}' does not accept input images."
+            if relay_model is not None
+            else f"The default relay model '{model}' does not accept input images. Set relay_model to one that does.",
+            "relay_model",
+        )
     advertised = [level.effort.strip().lower() for level in metadata.supported_reasoning_levels] if metadata else []
     if relay_reasoning_effort is None:
         effort = _DEFAULT_RELAY_REASONING_EFFORT[mode]

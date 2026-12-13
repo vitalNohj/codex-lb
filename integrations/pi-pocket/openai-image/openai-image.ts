@@ -235,8 +235,11 @@ export function codexRelay(models: ToolExecutionApi["models"], relay: Relay): { 
     const model = codexModel(models, id);
     if (!model) {
         if (relay.model === undefined) {
-            const thinking = relay.thinking ?? AUTO_THINKING[relay.mode];
-            return { model: id, effort: thinking === "minimal" ? "low" : thinking };
+            // Pi cannot check a chosen level for a model that it does not list.
+            if (relay.thinking !== undefined) {
+                throw new Error(`Pi's ChatGPT model list has no default relay model, so it cannot check relay_thinking ${relay.thinking}. Choose a relay_model from the list, or use Auto thinking.`);
+            }
+            return { model: id, effort: AUTO_THINKING[relay.mode] };
         }
         throw new Error(`Pi's ChatGPT model list has no relay model ${JSON.stringify(id)}. Choose another relay model.`);
     }

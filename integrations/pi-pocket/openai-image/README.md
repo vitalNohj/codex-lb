@@ -90,7 +90,8 @@ A call that omits one uses the matching setting in the extension's settings:
 With the ChatGPT sign-in, a chosen relay model must be in Pi's ChatGPT model
 list, and a chosen thinking level must be one that Pi says the model supports.
 Otherwise the call fails before it sends anything. Auto thinking uses the
-nearest level the model supports. A blank `relay_model` in a call fails; a
+nearest level the model supports. If Pi lists no default relay, only Auto
+thinking works. A blank `relay_model` in a call fails; a
 blank **Relay model** setting means the default. With an image server, the extension
 sends only the options that differ from the defaults, as `prompt_mode`,
 `relay_model`, and `relay_reasoning_effort`. Codex LB checks them and refuses

@@ -309,6 +309,15 @@ class TestResolveImageRelayOptions:
         assert _relay().model == "gpt-6-luna"
         assert _relay(has_input_images=True).model == "gpt-5.6-luna"
 
+    @pytest.mark.asyncio
+    async def test_edit_refuses_a_text_only_last_resort_relay(self) -> None:
+        await _serve(_catalog_model("gpt-5.6-luna", modalities=("text",)))
+        assert _relay().model == "gpt-5.6-luna"
+        with pytest.raises(ClientPayloadError) as exc_info:
+            _relay(has_input_images=True)
+        assert exc_info.value.param == "relay_model"
+        assert "The default relay model 'gpt-5.6-luna' does not accept input images" in str(exc_info.value)
+
     @pytest.mark.parametrize(
         ("fields", "param", "message"),
         [

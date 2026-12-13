@@ -403,7 +403,7 @@ test("keeps gpt-5.6-luna as the relay when Pi lists no default relay", () => {
     const none = { getModel: () => undefined } as unknown as ToolExecutionApi["models"];
     assert.deepEqual(codexRelay(none, { mode: "verbatim" }), { model: "gpt-5.6-luna", effort: "low" });
     assert.deepEqual(codexRelay(none, { mode: "rewrite" }), { model: "gpt-5.6-luna", effort: "medium" });
-    assert.deepEqual(codexRelay(none, { mode: "verbatim", thinking: "minimal" }), { model: "gpt-5.6-luna", effort: "low" });
+    assert.throws(() => codexRelay(none, { mode: "verbatim", thinking: "max" }), /cannot check relay_thinking max/);
     assert.throws(() => codexRelay(none, { mode: "verbatim", model: "gpt-6-luna" }), /no relay model "gpt-6-luna"/);
 });
 
