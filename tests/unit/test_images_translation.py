@@ -9,7 +9,14 @@ from typing import Any, cast
 
 import pytest
 
+from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.images import V1ImageResponse, V1ImagesEditsForm, V1ImagesGenerationsRequest
+from app.core.openai.model_registry import (
+    MODEL_SOURCE_KIND_SUBSCRIPTION,
+    ReasoningLevel,
+    UpstreamModel,
+    get_model_registry,
+)
 from app.core.types import JsonValue
 from app.modules.proxy import images_service
 
@@ -200,6 +207,229 @@ class TestImagesEditToResponsesRequest:
             mask=None,
         )
         assert _tool(responses)["input_fidelity"] == "high"
+
+
+# ---------------------------------------------------------------------------
+# Relay options: prompt mode, relay model, relay reasoning effort
+# ---------------------------------------------------------------------------
+
+
+def _catalog_model(
+    slug: str,
+    *,
+    efforts: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max"),
+    default_effort: str = "medium",
+    modalities: tuple[str, ...] = ("text", "image"),
+    source_kind: str = MODEL_SOURCE_KIND_SUBSCRIPTION,
+) -> UpstreamModel:
+    return UpstreamModel(
+        slug=slug,
+        display_name=slug,
+        description=slug,
+        context_window=128000,
+        input_modalities=modalities,
+        supported_reasoning_levels=tuple(ReasoningLevel(effort=effort, description=effort) for effort in efforts),
+        default_reasoning_level=default_effort,
+        supports_reasoning_summaries=False,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=False,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version=None,
+        priority=0,
+        available_in_plans=frozenset({"plus"}),
+        source_kind=source_kind,
+    )
+
+
+async def _serve(*models: UpstreamModel) -> None:
+    await get_model_registry().update({"plus": list(models)})
+
+
+def _relay(**fields: Any) -> images_service.ImageRelayOptions:
+    values: dict[str, Any] = {
+        "prompt_mode": None,
+        "relay_model": None,
+        "relay_reasoning_effort": None,
+        "has_input_images": False,
+    }
+    values.update(fields)
+    return images_service.resolve_image_relay_options(**values)
+
+
+class TestResolveImageRelayOptions:
+    @pytest.mark.asyncio
+    async def test_defaults_to_verbatim_gpt_6_luna_and_low(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna"), _catalog_model("gpt-5.6-luna"))
+        assert _relay() == images_service.ImageRelayOptions(
+            prompt_mode="verbatim", model="gpt-6-luna", reasoning_effort="low"
+        )
+
+    @pytest.mark.asyncio
+    async def test_rewrite_defaults_to_medium(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna"))
+        relay = _relay(prompt_mode="Rewrite")
+        assert (relay.prompt_mode, relay.reasoning_effort) == ("rewrite", "medium")
+
+    @pytest.mark.asyncio
+    async def test_default_relay_falls_back_to_host_order_without_gpt_6_luna(self) -> None:
+        await _serve(_catalog_model("gpt-5.5", efforts=("low", "medium", "high", "xhigh")))
+        assert _relay().model == "gpt-5.5"
+
+    def test_cold_registry_uses_the_bootstrap_host(self) -> None:
+        # The bootstrap catalog has no gpt-6-luna, so the existing order applies.
+        assert _relay().model == "gpt-5.6-luna"
+
+    @pytest.mark.asyncio
+    async def test_default_effort_never_fails_the_request(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("medium", "high"), default_effort="high"))
+        assert _relay().reasoning_effort == "high"
+
+    @pytest.mark.asyncio
+    async def test_explicit_model_and_effort_pass_through(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna"), _catalog_model("gpt-6-sol"))
+        relay = _relay(relay_model="gpt-6-sol", relay_reasoning_effort="XHigh", has_input_images=True)
+        assert (relay.model, relay.reasoning_effort) == ("gpt-6-sol", "xhigh")
+
+    @pytest.mark.asyncio
+    async def test_minimal_maps_to_lowest_advertised_and_none_passes(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("medium", "high")))
+        assert _relay(relay_reasoning_effort="minimal").reasoning_effort == "medium"
+        assert _relay(relay_reasoning_effort="none").reasoning_effort == "none"
+
+    @pytest.mark.asyncio
+    async def test_minimal_uses_effort_rank_not_catalog_order(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("high", "xhigh", "low", "medium")))
+        assert _relay(relay_reasoning_effort="minimal").reasoning_effort == "low"
+
+    @pytest.mark.asyncio
+    async def test_catalog_ultra_counts_as_its_wire_value_max(self) -> None:
+        await _serve(
+            _catalog_model("gpt-6-luna", efforts=("low", "medium", "high", "xhigh", "ultra")),
+            _catalog_model("gpt-5.5", efforts=("low", "medium", "high", "xhigh")),
+        )
+        assert _relay(relay_reasoning_effort="max").reasoning_effort == "max"
+        relay = images_service.apply_enforced_relay_reasoning_effort(_relay(), "max")
+        assert relay.reasoning_effort == "max"
+        with pytest.raises(ClientPayloadError) as exc_info:
+            images_service.apply_enforced_relay_reasoning_effort(_relay(relay_model="gpt-5.5"), "max")
+        assert "The API key enforces reasoning effort 'max'" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_catalog_default_ultra_counts_as_max(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", efforts=("high", "ultra"), default_effort="ultra"))
+        assert _relay().reasoning_effort == "max"
+
+    @pytest.mark.asyncio
+    async def test_default_relay_for_edits_skips_text_only_candidates(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-luna"))
+        assert _relay().model == "gpt-6-luna"
+        assert _relay(has_input_images=True).model == "gpt-5.6-luna"
+
+    @pytest.mark.asyncio
+    async def test_unknown_modalities_do_not_block_edits(self) -> None:
+        await _serve(_catalog_model("gpt-6-luna", modalities=()), _catalog_model("gpt-6-sol", modalities=()))
+        assert _relay(has_input_images=True).model == "gpt-6-luna"
+        assert _relay(relay_model="gpt-6-sol", has_input_images=True).model == "gpt-6-sol"
+
+    @pytest.mark.asyncio
+    async def test_edit_refuses_a_text_only_last_resort_relay(self) -> None:
+        await _serve(_catalog_model("gpt-5.6-luna", modalities=("text",)))
+        assert _relay().model == "gpt-5.6-luna"
+        with pytest.raises(ClientPayloadError) as exc_info:
+            _relay(has_input_images=True)
+        assert exc_info.value.param == "relay_model"
+        assert "The default relay model 'gpt-5.6-luna' does not accept input images" in str(exc_info.value)
+
+    @pytest.mark.parametrize(
+        ("fields", "param", "message"),
+        [
+            ({"prompt_mode": "expand"}, "prompt_mode", "Invalid prompt_mode 'expand'"),
+            ({"relay_model": "gpt-9-unknown"}, "relay_model", "Unknown relay_model 'gpt-9-unknown'"),
+            ({"relay_model": " "}, "relay_model", "Unknown relay_model"),
+            ({"relay_model": "gpt-image-2"}, "relay_model", "Unknown relay_model 'gpt-image-2'"),
+            ({"relay_reasoning_effort": "huge"}, "relay_reasoning_effort", "Invalid relay_reasoning_effort 'huge'"),
+            (
+                {"relay_model": "gpt-5.5", "relay_reasoning_effort": "max"},
+                "relay_reasoning_effort",
+                "relay_model 'gpt-5.5' does not support relay_reasoning_effort 'max'",
+            ),
+            (
+                {"relay_model": "text-only", "has_input_images": True},
+                "relay_model",
+                "relay_model 'text-only' does not accept input images",
+            ),
+            ({"relay_model": "source-model"}, "relay_model", "Unknown relay_model 'source-model'"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_invalid_fields_are_refused_not_replaced(
+        self, fields: dict[str, Any], param: str, message: str
+    ) -> None:
+        await _serve(
+            _catalog_model("gpt-6-luna"),
+            _catalog_model("gpt-5.5", efforts=("low", "medium", "high", "xhigh")),
+            _catalog_model("text-only", modalities=("text",)),
+            _catalog_model("source-model", source_kind="openai_compatible"),
+        )
+        with pytest.raises(ClientPayloadError) as exc_info:
+            _relay(**fields)
+        assert exc_info.value.param == param
+        assert exc_info.value.code == "invalid_request_error"
+        assert message in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_suppressed_model_is_refused(self) -> None:
+        registry = get_model_registry()
+        luna = _catalog_model("gpt-6-luna")
+        sol = _catalog_model("gpt-6-sol")
+        await registry.update({"plus": [luna, sol]}, per_account_results={"acct": ("plus", [luna, sol])})
+        await registry.update({"plus": [luna]}, per_account_results={"acct": ("plus", [luna])})
+        assert registry.is_suppressed_model("gpt-6-sol")
+        with pytest.raises(ClientPayloadError):
+            _relay(relay_model="gpt-6-sol")
+
+
+class TestRelayRequestShape:
+    def test_verbatim_keeps_todays_instructions(self) -> None:
+        payload = V1ImagesGenerationsRequest.model_validate({"prompt": "fox"})
+        responses = images_service.images_generation_to_responses_request(
+            payload.model_copy(update={"model": "gpt-image-2"}),
+            host_model="gpt-6-luna",
+            prompt_mode="verbatim",
+            reasoning_effort="low",
+        )
+        assert responses.instructions == (
+            "You are an image generator. When asked, you MUST call the image_generation tool exactly once and "
+            "return only that tool call. Do not produce any additional text output. Mirror the user's request "
+            "verbatim into the tool's prompt argument."
+        )
+        assert responses.reasoning is not None and responses.reasoning.effort == "low"
+        assert responses.tool_choice == {"type": "image_generation"}
+
+    def test_rewrite_uses_rewrite_instructions_for_edits(self) -> None:
+        form = V1ImagesEditsForm.model_validate({"model": "gpt-image-2", "prompt": "add a hat"})
+        responses = images_service.images_edit_to_responses_request(
+            form,
+            host_model="gpt-6-sol",
+            images=[(b"data", "image/png")],
+            mask=None,
+            prompt_mode="rewrite",
+            reasoning_effort="high",
+        )
+        assert responses.model == "gpt-6-sol"
+        assert "Study the user's request and every attached input image" in responses.instructions
+        assert "word for word" in responses.instructions
+        assert "Mirror the user's request verbatim" not in responses.instructions
+        assert responses.reasoning is not None and responses.reasoning.effort == "high"
+        assert responses.tool_choice == {"type": "image_generation"}
+        assert _tool(responses)["action"] == "edit"
+
+    def test_reasoning_is_omitted_without_an_effort(self) -> None:
+        payload = V1ImagesGenerationsRequest.model_validate({"model": "gpt-image-2", "prompt": "fox"})
+        responses = images_service.images_generation_to_responses_request(payload, host_model="gpt-6-luna")
+        assert responses.reasoning is None
 
 
 # ---------------------------------------------------------------------------

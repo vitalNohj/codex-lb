@@ -68,9 +68,38 @@ redirects. The prompt and any input images go to that server.
 | `background` | `auto` (default) or `opaque`. `gpt-image-2` cannot make a transparent background. |
 | `output_format` | `png` (default), `jpeg`, `webp`. |
 | `output_compression` | 0 to 100, for `jpeg` and `webp` only. |
+| `prompt_mode` | `verbatim` sends the prompt word for word. `rewrite` lets the relay model study the input images and expand the prompt before it draws. |
+| `relay_model` | The model that passes the prompt to the image model, such as `gpt-6-sol`. |
+| `relay_thinking` | The relay model's reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
 
 These follow codex-lb's checks for `gpt-image-2`, so a bad value fails before
 anything is sent.
+
+### Relay options
+
+The relay is the chat model that receives the request and calls the image
+model. Each call can set `prompt_mode`, `relay_model`, and `relay_thinking`.
+A call that omits one uses the matching setting in the extension's settings:
+
+| Setting | Default | Use |
+| --- | --- | --- |
+| **Prompt mode** | Word for word | Word for word sends Pi's prompt unchanged. Rewrite first lets the relay expand it, as ChatGPT does. |
+| **Relay model** | Empty | Empty uses `gpt-6-luna`, or `gpt-5.6-luna` then `gpt-5.5` when it is not available. |
+| **Relay thinking** | Auto | Auto uses `low` for word for word and `medium` for rewrite first. |
+
+With the ChatGPT sign-in, a chosen relay model must be in Pi's ChatGPT model
+list, and a chosen thinking level must be one that Pi says the model supports.
+Otherwise the call fails before it sends anything. Auto thinking uses the
+nearest level the model supports. If Pi lists no default relay, only Auto
+thinking works. A blank `relay_model` in a call fails; a
+blank **Relay model** setting means the default. With an image server, the extension
+sends only the options that differ from the defaults, as `prompt_mode`,
+`relay_model`, and `relay_reasoning_effort`. Codex LB checks them and refuses
+an unknown model. The OpenAI API and other servers do not accept these
+fields, so keep the defaults there.
+
+In rewrite mode the image model draws from the relay's prompt, not Pi's. The
+tool result shows the revised prompt when the service returns one.
 
 `openai_edit_image` also takes `images`: 1 to 16 paths of PNG, JPEG, or WebP
 files, relative to the session's folder or absolute, such as an attached image's
@@ -97,9 +126,10 @@ outside the edit, composite the edited region back onto the original.
 
 ## Write the prompt
 
-The tools send the `prompt` word for word to the image model. Write the full
-instructions there. Add useful details only when the request is generic. For
-complex prompts, name the use case and use short labels as needed: Input
+In verbatim mode (the default), the tools send the `prompt` word for word to
+the image model. Write the full instructions there. In rewrite mode, the relay
+model expands the prompt first, so a short request also works. Add useful
+details only when the request is generic. For complex prompts, name the use case and use short labels as needed: Input
 images, Subject, Style/medium, Composition/framing, Lighting/mood,
 Constraints, and Avoid. Quote any text that must appear and say where it goes.
 

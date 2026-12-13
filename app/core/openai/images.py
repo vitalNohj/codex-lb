@@ -303,6 +303,12 @@ class V1ImagesGenerationsRequest(BaseModel):
     # that send it (instead of silently dropping it via ``extra=ignore``).
     input_fidelity: str | None = None
     user: str | None = None
+    #: codex-lb extensions for the internal Responses (relay) model. Each is
+    #: optional; ``images_service.resolve_image_relay_options`` validates the
+    #: values and fills the defaults.
+    prompt_mode: str | None = None
+    relay_model: str | None = None
+    relay_reasoning_effort: str | None = None
 
     @field_validator("model")
     @classmethod
@@ -339,6 +345,12 @@ class V1ImagesEditsForm(BaseModel):
     stream: bool = False
     input_fidelity: str | None = None
     user: str | None = None
+    #: codex-lb extensions for the internal Responses (relay) model. Each is
+    #: optional; ``images_service.resolve_image_relay_options`` validates the
+    #: values and fills the defaults.
+    prompt_mode: str | None = None
+    relay_model: str | None = None
+    relay_reasoning_effort: str | None = None
 
     @field_validator("model")
     @classmethod

@@ -110,6 +110,7 @@ from app.core.exceptions import (
     ProxyAuthError,
     ProxyModelNotAllowed,
     ProxyRateLimitError,
+    ProxyReasoningEffortNotAllowed,
     ProxySharedApiKeyDenied,
     ProxyUpstreamError,
 )
@@ -143,7 +144,6 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.host_models import resolve_default_host_model
 from app.core.openai.images import (
     DEFAULT_PUBLIC_IMAGE_MODEL,
     V1ImageResponse,
@@ -415,6 +415,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    enforced_wire_reasoning_effort,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -429,6 +430,7 @@ from app.modules.proxy.request_policy import (
     sanitize_source_chat_payload,
     strip_terminal_compaction_trigger_input,
     validate_model_access,
+    validate_reasoning_effort_access,
     validate_top_level_compaction_trigger_input_shape,
 )
 from app.modules.proxy.responses_chat_bridge import (
@@ -775,6 +777,18 @@ _V1_IMAGES_EDITS_OPENAPI_EXTRA: Final[dict[str, Any]] = {
                         "input_fidelity": {
                             "anyOf": [{"type": "string"}, {"type": "null"}],
                             "title": "Input Fidelity",
+                        },
+                        "prompt_mode": {
+                            "anyOf": [{"type": "string"}, {"type": "null"}],
+                            "title": "Prompt Mode",
+                        },
+                        "relay_model": {
+                            "anyOf": [{"type": "string"}, {"type": "null"}],
+                            "title": "Relay Model",
+                        },
+                        "relay_reasoning_effort": {
+                            "anyOf": [{"type": "string"}, {"type": "null"}],
+                            "title": "Relay Reasoning Effort",
                         },
                         "user": {
                             "anyOf": [{"type": "string"}, {"type": "null"}],
@@ -3579,6 +3593,9 @@ async def v1_images_edits(
         partial_images = optional_text(form, "partial_images")
         input_fidelity = optional_text(form, "input_fidelity")
         user = optional_text(form, "user")
+        prompt_mode = optional_text(form, "prompt_mode")
+        relay_model = optional_text(form, "relay_model")
+        relay_reasoning_effort = optional_text(form, "relay_reasoning_effort")
 
         file_items = uploaded_file_items(form)
         unknown_file = next(
@@ -3673,6 +3690,9 @@ async def v1_images_edits(
         "moderation": moderation if moderation is not None else "auto",
         "input_fidelity": input_fidelity,
         "user": user,
+        "prompt_mode": prompt_mode,
+        "relay_model": relay_model,
+        "relay_reasoning_effort": relay_reasoning_effort,
     }
     # Pydantic coerces these scalar fields from strings on its own as
     # long as the value is a valid representation (e.g. "1", "true");
@@ -3786,6 +3806,9 @@ async def codex_images_edits(
         "stream": raw_payload.get("stream", False),
         "input_fidelity": raw_payload.get("input_fidelity"),
         "user": raw_payload.get("user"),
+        "prompt_mode": raw_payload.get("prompt_mode"),
+        "relay_model": raw_payload.get("relay_model"),
+        "relay_reasoning_effort": raw_payload.get("relay_reasoning_effort"),
     }
     try:
         form_payload = V1ImagesEditsForm.model_validate(raw_form)
@@ -3933,6 +3956,75 @@ async def _prime_upstream_stream(
     return _replay(), None
 
 
+def _resolve_image_relay(
+    request: Request,
+    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
+    api_key: ApiKeyData | None,
+    *,
+    route: Literal["generations", "edits"],
+    stream: bool,
+    has_input_images: bool,
+    started_at: float,
+) -> images_service_module.ImageRelayOptions | Response:
+    """Validate the relay fields of an Images request, or return its error.
+
+    An explicit ``relay_model`` or ``relay_reasoning_effort`` must also pass
+    the API key's model and reasoning-effort allowlists, so a restricted key
+    cannot reach another model through the Images relay. Defaults are
+    internal and stay exempt, as the host model always was. A reasoning
+    effort that the key or a matching limit rule enforces replaces the relay
+    effort, as it replaces the client effort on the Responses routes; one the
+    relay model does not list is refused with a 400 before dispatch.
+    """
+    try:
+        relay = images_service_module.resolve_image_relay_options(
+            prompt_mode=payload.prompt_mode,
+            relay_model=payload.relay_model,
+            relay_reasoning_effort=payload.relay_reasoning_effort,
+            has_input_images=has_input_images,
+        )
+    except ClientPayloadError as exc:
+        record_images_route_observability(
+            route=route,
+            model=payload.model,
+            stream=stream,
+            status=400,
+            outcome="invalid_request",
+            started_at=started_at,
+        )
+        return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
+    try:
+        if payload.relay_model is not None:
+            validate_model_access(api_key, relay.model)
+        if payload.relay_reasoning_effort is not None:
+            validate_reasoning_effort_access(api_key, relay.reasoning_effort)
+        enforced_effort = enforced_wire_reasoning_effort(api_key, relay.model)
+    except (ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed) as exc:
+        record_images_route_observability(
+            route=route,
+            model=payload.model,
+            stream=stream,
+            status=exc.status_code,
+            outcome="model_not_allowed" if isinstance(exc, ProxyModelNotAllowed) else "reasoning_effort_not_allowed",
+            started_at=started_at,
+        )
+        raise
+    if enforced_effort is None:
+        return relay
+    try:
+        return images_service_module.apply_enforced_relay_reasoning_effort(relay, enforced_effort)
+    except ClientPayloadError as exc:
+        record_images_route_observability(
+            route=route,
+            model=payload.model,
+            stream=stream,
+            status=400,
+            outcome="invalid_request",
+            started_at=started_at,
+        )
+        return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
+
+
 async def _proxy_images_generation_request(
     *,
     request: Request,
@@ -3995,7 +4087,19 @@ async def _proxy_images_generation_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
+    relay_or_error = _resolve_image_relay(
+        request,
+        payload,
+        api_key,
+        route=route,
+        stream=stream_requested,
+        has_input_images=route == "edits",
+        started_at=started_at,
+    )
+    if isinstance(relay_or_error, Response):
+        return relay_or_error
+    relay = relay_or_error
+    host_model = relay.model
 
     try:
         validate_model_access(api_key, effective_model)
@@ -4029,7 +4133,12 @@ async def _proxy_images_generation_request(
         raise
 
     try:
-        responses_payload = images_service_module.images_generation_to_responses_request(payload, host_model=host_model)
+        responses_payload = images_service_module.images_generation_to_responses_request(
+            payload,
+            host_model=host_model,
+            prompt_mode=relay.prompt_mode,
+            reasoning_effort=relay.reasoning_effort,
+        )
     except ValidationError as exc:
         await _release_reservation(reservation)
         record_images_route_observability(
@@ -4295,7 +4404,19 @@ async def _proxy_images_edit_request(
 
     public_model = payload.model
     assert public_model is not None
-    host_model = resolve_default_host_model()
+    relay_or_error = _resolve_image_relay(
+        request,
+        payload,
+        api_key,
+        route=route,
+        stream=stream_requested,
+        has_input_images=route == "edits",
+        started_at=started_at,
+    )
+    if isinstance(relay_or_error, Response):
+        return relay_or_error
+    relay = relay_or_error
+    host_model = relay.model
 
     try:
         validate_model_access(api_key, effective_model)
@@ -4334,6 +4455,8 @@ async def _proxy_images_edit_request(
             host_model=host_model,
             images=images,
             mask=mask,
+            prompt_mode=relay.prompt_mode,
+            reasoning_effort=relay.reasoning_effort,
         )
     except (ValidationError, ValueError) as exc:
         await _release_reservation(reservation)

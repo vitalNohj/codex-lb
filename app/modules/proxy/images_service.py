@@ -18,10 +18,16 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass
 from typing import Final, cast
 
 from app.core.errors import OpenAIErrorEnvelope, openai_error
 from app.core.openai.exceptions import ClientPayloadError
+from app.core.openai.host_models import (
+    host_model_metadata,
+    is_served_host_model,
+    resolve_default_image_relay_model,
+)
 from app.core.openai.images import (
     DEFAULT_PUBLIC_IMAGE_MODEL,
     V1ImageData,
@@ -32,10 +38,12 @@ from app.core.openai.images import (
     is_supported_image_model,
     validate_image_request_parameters,
 )
+from app.core.openai.model_registry import UpstreamModel
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
+from app.modules.proxy.request_policy import resolve_wire_reasoning_effort
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +56,48 @@ _IMAGE_GENERATION_INSTRUCTIONS: Final[str] = (
     "additional text output. Mirror the user's request verbatim into the tool's "
     "prompt argument."
 )
+
+#: Instructions for ``prompt_mode=rewrite``: the relay model studies the
+#: request and any input images, writes a fuller image prompt, and passes
+#: that prompt to the forced ``image_generation`` call (as ChatGPT does).
+_IMAGE_REWRITE_INSTRUCTIONS: Final[str] = (
+    "You are an image prompt writer for an image generator. Study the user's request and every attached "
+    "input image. Rewrite the request into one complete, detailed image prompt: keep every requested "
+    "detail; copy any exact or quoted text word for word and say where it goes; for each input image, say "
+    "what it shows, its role (base, reference, or insert), and what must stay unchanged; add only "
+    "specifics that help the image, such as subject, composition, style, and lighting, and never change "
+    "what was asked. Then you MUST call the image_generation tool exactly once with that prompt and return "
+    "only that tool call. Do not produce any additional text output."
+)
+
+#: ``prompt_mode`` values: ``verbatim`` mirrors the caller's prompt into the
+#: image tool; ``rewrite`` lets the relay model expand it first.
+IMAGE_PROMPT_MODES: Final[tuple[str, ...]] = ("verbatim", "rewrite")
+DEFAULT_IMAGE_PROMPT_MODE: Final[str] = "verbatim"
+
+#: ``relay_reasoning_effort`` values the Images routes accept. Model catalogs
+#: do not list ``none`` or ``minimal``. ``minimal`` becomes the relay model's
+#: lowest advertised effort, because the ChatGPT backend drops it (see
+#: ``normalize_unsupported_reasoning_effort``). ``none`` goes upstream as is;
+#: a model that refuses it fails with the upstream's error.
+IMAGE_RELAY_REASONING_EFFORTS: Final[tuple[str, ...]] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_RELAY_EFFORT_RANK: Final[Mapping[str, int]] = {
+    effort: rank for rank, effort in enumerate(IMAGE_RELAY_REASONING_EFFORTS)
+}
+
+#: Relay reasoning effort when the caller sends none: low to mirror a prompt,
+#: medium to rewrite one.
+_DEFAULT_RELAY_REASONING_EFFORT: Final[Mapping[str, str]] = {"verbatim": "low", "rewrite": "medium"}
+
+
+@dataclass(frozen=True, slots=True)
+class ImageRelayOptions:
+    """How the internal Responses (relay) model handles one Images request."""
+
+    prompt_mode: str
+    model: str
+    reasoning_effort: str
+
 
 #: Instruction tail appended to edit prompts so the host model knows that any
 #: trailing input_image acts as a mask (since OpenAI's Images Edits API has a
@@ -160,10 +210,24 @@ def _build_input_image_part(image_bytes: bytes, *, mime_type: str | None) -> dic
     }
 
 
+def _relay_instructions(prompt_mode: str) -> str:
+    if prompt_mode == "rewrite":
+        return _IMAGE_REWRITE_INSTRUCTIONS
+    return _IMAGE_GENERATION_INSTRUCTIONS
+
+
+def _relay_reasoning(reasoning_effort: str | None) -> dict[str, JsonValue]:
+    if reasoning_effort is None:
+        return {}
+    return {"reasoning": {"effort": reasoning_effort}}
+
+
 def images_generation_to_responses_request(
     payload: V1ImagesGenerationsRequest,
     *,
     host_model: str,
+    prompt_mode: str = DEFAULT_IMAGE_PROMPT_MODE,
+    reasoning_effort: str | None = None,
 ) -> ResponsesRequest:
     """Translate a ``/v1/images/generations`` request into a Responses request.
 
@@ -194,7 +258,7 @@ def images_generation_to_responses_request(
     return ResponsesRequest.model_validate(
         {
             "model": host_model,
-            "instructions": _IMAGE_GENERATION_INSTRUCTIONS,
+            "instructions": _relay_instructions(prompt_mode),
             "input": _build_user_message_input(payload.prompt),
             "tools": [tool],
             # Force the host model to invoke the image_generation tool
@@ -202,6 +266,7 @@ def images_generation_to_responses_request(
             # the auto choice would surface as a 5xx through this
             # adapter even though the request shape was valid.
             "tool_choice": {"type": "image_generation"},
+            **_relay_reasoning(reasoning_effort),
             "stream": True,
             "store": False,
         }
@@ -214,6 +279,8 @@ def images_edit_to_responses_request(
     host_model: str,
     images: list[tuple[bytes, str | None]],
     mask: tuple[bytes, str | None] | None,
+    prompt_mode: str = DEFAULT_IMAGE_PROMPT_MODE,
+    reasoning_effort: str | None = None,
 ) -> ResponsesRequest:
     """Translate a ``/v1/images/edits`` request into a Responses request.
 
@@ -260,7 +327,7 @@ def images_edit_to_responses_request(
     return ResponsesRequest.model_validate(
         {
             "model": host_model,
-            "instructions": _IMAGE_GENERATION_INSTRUCTIONS,
+            "instructions": _relay_instructions(prompt_mode),
             "input": _build_user_message_input(prompt_text, attached_images=attached),
             "tools": [tool],
             # Force the host model to invoke the image_generation tool.
@@ -270,6 +337,7 @@ def images_edit_to_responses_request(
             # the matching forced tool call in
             # ``images_generation_to_responses_request``.
             "tool_choice": {"type": "image_generation"},
+            **_relay_reasoning(reasoning_effort),
             # See ``images_generation_to_responses_request`` for why this is
             # always True regardless of what the public client requested.
             "stream": True,
@@ -299,6 +367,127 @@ def resolve_public_image_model(requested: str | None) -> str:
             error_type="invalid_request_error",
         )
     return resolved
+
+
+def _relay_invalid(message: str, param: str) -> ClientPayloadError:
+    return ClientPayloadError(message, param=param, code="invalid_request_error", error_type="invalid_request_error")
+
+
+def resolve_image_relay_options(
+    *,
+    prompt_mode: str | None,
+    relay_model: str | None,
+    relay_reasoning_effort: str | None,
+    has_input_images: bool,
+) -> ImageRelayOptions:
+    """Validate the optional relay fields of an Images request and fill defaults.
+
+    ``prompt_mode`` defaults to ``verbatim``. ``relay_model`` defaults to
+    ``gpt-6-luna`` when the catalog serves it, else the default host order;
+    an explicit model must be a subscription model the catalog serves, and is
+    never replaced. ``relay_reasoning_effort`` defaults to ``low`` (verbatim)
+    or ``medium`` (rewrite) and must be one the relay model advertises.
+    """
+    mode = DEFAULT_IMAGE_PROMPT_MODE if prompt_mode is None else prompt_mode.strip().lower()
+    if mode not in IMAGE_PROMPT_MODES:
+        raise _relay_invalid(
+            f"Invalid prompt_mode '{prompt_mode}'. Expected one of: {', '.join(IMAGE_PROMPT_MODES)}.",
+            "prompt_mode",
+        )
+
+    if relay_model is None:
+        model = resolve_default_image_relay_model(require_image_input=has_input_images)
+    else:
+        requested_model = relay_model.strip()
+        if not requested_model or not is_served_host_model(requested_model):
+            raise _relay_invalid(
+                f"Unknown relay_model '{relay_model}'. Use a Responses model that this server's catalog serves.",
+                "relay_model",
+            )
+        metadata = host_model_metadata(requested_model)
+        model = metadata.slug if metadata is not None else requested_model
+
+    metadata = host_model_metadata(model)
+    # The default skips text-only candidates, but its last resort can still be one.
+    # An empty modality list means unknown (the catalog omitted it), not text-only.
+    if (
+        has_input_images
+        and metadata is not None
+        and metadata.input_modalities
+        and "image" not in metadata.input_modalities
+    ):
+        raise _relay_invalid(
+            f"relay_model '{model}' does not accept input images."
+            if relay_model is not None
+            else f"The default relay model '{model}' does not accept input images. Set relay_model to one that does.",
+            "relay_model",
+        )
+    advertised = _advertised_relay_efforts(metadata)
+    if relay_reasoning_effort is None:
+        effort = _DEFAULT_RELAY_REASONING_EFFORT[mode]
+        if advertised and effort not in advertised:
+            # A default never fails the request: use the model's own default.
+            default_level = (
+                resolve_wire_reasoning_effort((metadata.default_reasoning_level or "").strip().lower())
+                if metadata
+                else ""
+            )
+            effort = default_level if default_level in advertised else advertised[0]
+        return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
+
+    effort = relay_reasoning_effort.strip().lower()
+    if effort not in IMAGE_RELAY_REASONING_EFFORTS:
+        raise _relay_invalid(
+            f"Invalid relay_reasoning_effort '{relay_reasoning_effort}'. "
+            f"Expected one of: {', '.join(IMAGE_RELAY_REASONING_EFFORTS)}.",
+            "relay_reasoning_effort",
+        )
+    effort = _supported_relay_effort(model, effort, advertised, enforced=False)
+    return ImageRelayOptions(prompt_mode=mode, model=model, reasoning_effort=effort)
+
+
+def _advertised_relay_efforts(metadata: UpstreamModel | None) -> list[str]:
+    """The relay model's listed efforts as wire values (``ultra`` is sent as ``max``), in catalog order."""
+    if metadata is None:
+        return []
+    efforts: list[str] = []
+    for level in metadata.supported_reasoning_levels:
+        effort = resolve_wire_reasoning_effort(level.effort.strip().lower())
+        if effort not in efforts:
+            efforts.append(effort)
+    return efforts
+
+
+def _supported_relay_effort(model: str, effort: str, advertised: list[str], *, enforced: bool) -> str:
+    """Map ``minimal`` to the lowest advertised effort and refuse one the relay does not list."""
+    if effort == "minimal":
+        # The lowest advertised effort by rank, whatever order the catalog lists.
+        ranked = sorted(
+            (level for level in advertised if level in _RELAY_EFFORT_RANK and level not in ("none", "minimal")),
+            key=_RELAY_EFFORT_RANK.__getitem__,
+        )
+        effort = ranked[0] if ranked else "low"
+    if advertised and effort not in advertised and effort != "none":
+        cause = (
+            f"The API key enforces reasoning effort '{effort}', which relay_model '{model}' does not support."
+            if enforced
+            else f"relay_model '{model}' does not support relay_reasoning_effort '{effort}'."
+        )
+        raise _relay_invalid(f"{cause} Supported values: {', '.join(advertised)}.", "relay_reasoning_effort")
+    return effort
+
+
+def apply_enforced_relay_reasoning_effort(relay: ImageRelayOptions, enforced_effort: str) -> ImageRelayOptions:
+    """Replace the relay effort with one an API key enforces, after the same checks as a caller's effort.
+
+    The Responses routes send an enforced effort as is. The Images relay is a
+    model the caller may not have chosen, so an enforced effort that it does
+    not support is refused with a 400 rather than failing upstream.
+    """
+    metadata = host_model_metadata(relay.model)
+    advertised = _advertised_relay_efforts(metadata)
+    effort = _supported_relay_effort(relay.model, enforced_effort.strip().lower(), advertised, enforced=True)
+    return ImageRelayOptions(prompt_mode=relay.prompt_mode, model=relay.model, reasoning_effort=effort)
 
 
 def validate_generations_payload(payload: V1ImagesGenerationsRequest) -> V1ImagesGenerationsRequest:
