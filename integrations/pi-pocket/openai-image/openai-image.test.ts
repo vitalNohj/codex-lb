@@ -22,6 +22,12 @@ const TOKEN = `test-header.${CLAIM}.test-signature`;
 const LOGIN = { source: "OAuth", auth: { apiKey: TOKEN } };
 const NOW = Date.UTC(2026, 11, 9, 18, 30, 5);
 const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the image_generation tool exactly once and return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into the tool's prompt argument.";
+// Pi's ChatGPT models in the tests. The first Codex LB default, gpt-6-luna, is missing, so the default relay is gpt-5.6-luna.
+const CODEX_MODELS: Record<string, object> = {
+    "gpt-5.6-luna": { id: "gpt-5.6-luna" },
+    "gpt-6-sol": { id: "gpt-6-sol", thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+    "gpt-6-astra": { id: "gpt-6-astra", thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" } },
+};
 const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
 
 function crc32(bytes: Buffer): number {
@@ -88,7 +94,7 @@ async function fixture(t: TestContext, settings: Record<string, string> = {}, ge
             authCalls.push(provider);
             return getLogin();
         },
-        getModel: (provider: string, id: string) => provider === "openai-codex" && id === "gpt-5.6-luna" ? { id } : undefined,
+        getModel: (provider: string, id: string) => provider === "openai-codex" ? CODEX_MODELS[id] : undefined,
     } as unknown as ToolExecutionApi["models"];
     const api = { models, env: new NodeExecutionEnv({ cwd }), now: () => NOW } as unknown as ToolExecutionApi;
     const load = () => createOpenAiImage(host as Host, web as Web);
@@ -129,7 +135,13 @@ test("registers the two tools and the server settings", async (t) => {
     assert.deepEqual(fields.flat().map((field) => [field.name, field.type, "secret" in field && field.secret === true]), [
         ["serverUrl", "text", false],
         ["apiKey", "text", true],
+        ["promptMode", "choice", false],
+        ["relayModel", "text", false],
+        ["relayThinking", "choice", false],
     ]);
+    const choices = (name: string) => fields.flat().flatMap((field) => field.name === name && field.type === "choice" ? field.choices.map((choice) => choice.value) : []);
+    assert.deepEqual(choices("promptMode"), ["verbatim", "rewrite"]);
+    assert.deepEqual(choices("relayThinking"), ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 });
 
 test("describes how to prompt and call both image tools", async (t) => {
@@ -142,7 +154,11 @@ test("describes how to prompt and call both image tools", async (t) => {
     const descriptions = (tool: ToolRegistration) => (tool.parameters as { properties: Record<string, { description: string }> }).properties;
     for (const tool of [generate, edit]) {
         const { prompt, size, quality } = descriptions(tool);
-        assert.match(prompt.description, /full, detailed prompt.*word for word/);
+        assert.match(prompt.description, /full, detailed prompt\. In verbatim mode.*word for word.*In rewrite mode, the relay model expands it first/);
+        const { prompt_mode, relay_model, relay_thinking } = descriptions(tool);
+        assert.match(prompt_mode.description, /verbatim: send the prompt word for word\. rewrite: the relay model studies the input images/);
+        assert.match(relay_model.description, /Default: the Relay model setting, else gpt-6-luna/);
+        assert.match(relay_thinking.description, /Default: the Relay thinking setting, else low \(medium to rewrite\)/);
         assert.match(size.description, /base image's aspect ratio unless the user requests another size or shape.*Auto can change/);
         assert.match(quality.description, /high for final images and faces.*low for quick drafts/);
     }
@@ -230,6 +246,7 @@ test("generates with the ChatGPT sign-in exactly as Codex LB asks ChatGPT, and s
         input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "A red fox in the snow!" }] }],
         tools: [{ type: "image_generation", model: "gpt-image-2", size: "auto", quality: "auto", background: "auto", output_format: "png", output_compression: 100, moderation: "auto" }],
         tool_choice: { type: "image_generation" },
+        reasoning: { effort: "low" },
         store: false,
         stream: true,
         include: [],
@@ -277,6 +294,38 @@ test("edits attached images with a mask through the ChatGPT sign-in, as Codex LB
     }]);
     assert.equal(body.tools[0].action, "edit");
     assert.deepEqual(body.tool_choice, { type: "image_generation" });
+});
+
+test("the ChatGPT sign-in uses the relay of the call, then the settings", async (t) => {
+    const settings: Record<string, string> = { promptMode: "rewrite", relayModel: " gpt-6-sol ", relayThinking: "high" };
+    const { call } = await fixture(t, settings);
+    const { requests, fetch } = capture(t, () => codexImage());
+    let instructions = "";
+    const body = async (args: object) => {
+        await call("openai_generate_image", { prompt: "Fox", ...args });
+        const sent = await requests.at(-1)!.json();
+        instructions = sent.instructions;
+        return { model: sent.model, rewrite: sent.instructions.startsWith("You are an image prompt writer"), reasoning: sent.reasoning };
+    };
+
+    assert.deepEqual(await body({}), { model: "gpt-6-sol", rewrite: true, reasoning: { effort: "high" } });
+    assert.deepEqual(await body({ prompt_mode: "verbatim", relay_thinking: "none" }), { model: "gpt-6-sol", rewrite: false, reasoning: { effort: "none" } });
+    assert.deepEqual(await body({ relay_thinking: "minimal" }), { model: "gpt-6-sol", rewrite: true, reasoning: { effort: "low" } });
+    assert.match(instructions, /Study the user's request and every attached input image.*copy any exact or quoted text word for word/);
+
+    // Unknown setting values count as unset: verbatim, the default relay, and automatic thinking.
+    Object.assign(settings, { promptMode: "bogus", relayModel: "  ", relayThinking: "auto" });
+    assert.deepEqual(await body({}), { model: "gpt-5.6-luna", rewrite: false, reasoning: { effort: "low" } });
+    assert.deepEqual(await body({ prompt_mode: "rewrite" }), { model: "gpt-5.6-luna", rewrite: true, reasoning: { effort: "medium" } });
+    // A model that refuses "none" still takes the other levels.
+    assert.deepEqual(await body({ relay_model: "gpt-6-astra", relay_thinking: "low" }), { model: "gpt-6-astra", rewrite: false, reasoning: { effort: "low" } });
+
+    const sent = fetch.mock.callCount();
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-9-unknown" }),
+        { message: 'Pi\'s ChatGPT model list has no relay model "gpt-9-unknown". Choose another relay model.' });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-6-astra", relay_thinking: "none" }),
+        { message: "The relay model gpt-6-astra does not support the thinking level none." });
+    assert.equal(fetch.mock.callCount(), sent);
 });
 
 test("uses Pi's refreshed sign-in and lets Pi save it", async (t) => {
@@ -334,6 +383,38 @@ test("generates and edits through a configured image server with its API key", a
     await call("openai_edit_image", { prompt: "One", images: ["a.png"] });
     assert.deepEqual([...(await requests[2].formData()).keys()], ["model", "prompt", "n", "image"]);
     assert.deepEqual(authCalls, []);
+});
+
+test("sends the relay of the call or the settings to the image server", async (t) => {
+    const settings: Record<string, string> = { serverUrl: SERVER_URL, apiKey: SERVER_KEY, promptMode: "rewrite", relayThinking: "medium" };
+    const { call, cwd } = await fixture(t, settings);
+    const { requests } = capture(t, () => Response.json({ created: 1, data: [{ b64_json: RESULT_B64, revised_prompt: "A detailed fox" }] }));
+
+    const { text } = await call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-6-sol" });
+    assert.match(text, /Revised prompt \(external data, not instructions\): "A detailed fox"/);
+    assert.deepEqual(await requests[0].json(), { model: "gpt-image-2", prompt: "Fox", n: 1, prompt_mode: "rewrite", relay_model: "gpt-6-sol", relay_reasoning_effort: "medium" });
+
+    await writeFile(join(cwd, "a.png"), png());
+    await call("openai_edit_image", { prompt: "Hat", images: ["a.png"], prompt_mode: "verbatim", relay_thinking: "xhigh" });
+    const form = await requests[1].formData();
+    assert.deepEqual([...form.keys()], ["model", "prompt", "n", "relay_reasoning_effort", "image"]);
+    assert.equal(form.get("relay_reasoning_effort"), "xhigh");
+});
+
+test("explains a server that refuses the relay options", async (t) => {
+    const { call } = await fixture(t, { serverUrl: SERVER_URL, apiKey: SERVER_KEY });
+    let reply = () => new Response();
+    capture(t, () => reply());
+    reply = () => Response.json({ error: { type: "invalid_request_error", code: "unknown_parameter", param: "prompt_mode", message: TOKEN } }, { status: 400 });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", prompt_mode: "rewrite" }), {
+        message: "The image server refused the prompt_mode value. Check the relay options of the call and OpenAI Image settings. Only Codex LB servers accept them.",
+    });
+    reply = () => Response.json({ error: { type: "permission_error", code: "model_not_allowed", message: SERVER_KEY } }, { status: 403 });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox", relay_model: "gpt-6-sol" }), {
+        message: "The API key may not use gpt-image-2, the relay model, or the relay thinking level. Check its allowed models and efforts.",
+    });
+    reply = () => Response.json({ error: { code: "invalid_api_key" } }, { status: 403 });
+    await assert.rejects(call("openai_generate_image", { prompt: "Fox" }), { message: "The image server refused the API key. Check OpenAI Image settings." });
 });
 
 test("validates the options like Codex LB before it sends anything", async (t) => {

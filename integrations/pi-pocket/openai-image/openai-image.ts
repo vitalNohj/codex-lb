@@ -20,13 +20,29 @@ import type { Host, Web } from "./_pocket.d.ts";
 const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
 const CODEX_VERSION = "0.163.0";
 const CODEX_USER_AGENT = `codex_cli_rs/${CODEX_VERSION} (Mac OS 26.5.0; arm64) iTerm.app/3.6.10`;
-// Codex LB's host models for image requests, in order (app/core/openai/host_models.py).
-const HOST_MODELS = ["gpt-5.6-luna", "gpt-5.5"];
+// Codex LB's default relay models for image requests, in order (app/core/openai/host_models.py).
+const HOST_MODELS = ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.5"];
 const IMAGE_MODEL = "gpt-image-2";
-// The instructions that Codex LB sends (app/modules/proxy/images_service.py).
-const INSTRUCTIONS = "You are an image generator. When asked, you MUST call the image_generation tool exactly once and "
-    + "return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into "
-    + "the tool's prompt argument.";
+// The instructions that Codex LB sends for each prompt mode (app/modules/proxy/images_service.py).
+const INSTRUCTIONS: Readonly<Record<PromptMode, string>> = {
+    verbatim: "You are an image generator. When asked, you MUST call the image_generation tool exactly once and "
+        + "return only that tool call. Do not produce any additional text output. Mirror the user's request verbatim into "
+        + "the tool's prompt argument.",
+    rewrite: "You are an image prompt writer for an image generator. Study the user's request and every attached "
+        + "input image. Rewrite the request into one complete, detailed image prompt: keep every requested "
+        + "detail; copy any exact or quoted text word for word and say where it goes; for each input image, say "
+        + "what it shows, its role (base, reference, or insert), and what must stay unchanged; add only "
+        + "specifics that help the image, such as subject, composition, style, and lighting, and never change "
+        + "what was asked. Then you MUST call the image_generation tool exactly once with that prompt and return "
+        + "only that tool call. Do not produce any additional text output.",
+};
+const PROMPT_MODES = ["verbatim", "rewrite"] as const;
+const THINKING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+// The relay thinking when neither the call nor the settings choose one, as Codex LB does: low to copy, medium to rewrite.
+const AUTO_THINKING: Readonly<Record<PromptMode, Thinking>> = { verbatim: "low", rewrite: "medium" };
+// Codex LB request fields for the relay. Other servers, such as the OpenAI API, refuse them.
+const RELAY_PARAMS = new Set(["prompt_mode", "relay_model", "relay_reasoning_effort"]);
+const RELAY_REFUSED = new Set(["model_not_allowed", "reasoning_effort_not_allowed"]);
 // The mask hint follows the Images API rule that transparent areas are the ones to edit. Codex LB's hint says the
 // opposite, "non-transparent"; this drop-in keeps one rule for both paths, the one its tools describe.
 const MASK_HINT = "\n\n(The final attached image is a mask: only modify the regions where the mask is fully transparent, and keep the rest unchanged.)";
@@ -65,6 +81,8 @@ const RATE_CODES = new Set(["rate_limit_exceeded", "rate_limit_error"]);
 const POLICY_CODES = new Set(["content_policy_violation", "moderation_blocked", "image_generation_user_error", "safety_violation"]);
 const INVALID_CODES = new Set(["invalid_request_error", "invalid_value", "invalid_image", "invalid_image_format", "image_too_large", "unsupported_value"]);
 
+type PromptMode = typeof PROMPT_MODES[number];
+type Thinking = typeof THINKING_LEVELS[number];
 type Quality = "low" | "medium" | "high" | "auto";
 type Background = "auto" | "opaque";
 type Format = "png" | "jpeg" | "webp";
@@ -77,6 +95,19 @@ interface ImageOptions {
     background?: Background;
     output_format?: Format;
     output_compression?: number;
+}
+
+interface RelayOptions {
+    prompt_mode?: PromptMode;
+    relay_model?: string;
+    relay_thinking?: Thinking;
+}
+
+/** The relay for one call: an undefined model or thinking means automatic. */
+export interface Relay {
+    mode: PromptMode;
+    model?: string;
+    thinking?: Thinking;
 }
 
 interface InputImage {
@@ -179,15 +210,32 @@ async function codexLogin(models: ToolExecutionApi["models"], signal: AbortSigna
     return { token, accountId };
 }
 
-/** The first Codex LB host model that Pi's catalog lists for the ChatGPT sign-in. */
-function hostModel(models: ToolExecutionApi["models"]): string {
-    return HOST_MODELS.find((id) => {
-        try {
-            return models.getModel("openai-codex", id) !== undefined;
-        } catch {
-            return false;
-        }
-    }) ?? HOST_MODELS[0];
+function codexModel(models: ToolExecutionApi["models"], id: string): ReturnType<ToolExecutionApi["models"]["getModel"]> | undefined {
+    try {
+        return models.getModel("openai-codex", id) ?? undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/** The relay model and reasoning effort for the ChatGPT sign-in. A chosen model or thinking that Pi's catalog refuses fails. */
+export function codexRelay(models: ToolExecutionApi["models"], relay: Relay): { model: string; effort?: string } {
+    let model = relay.model;
+    if (model === undefined) {
+        // The first Codex LB default relay that Pi's catalog lists.
+        model = HOST_MODELS.find((id) => codexModel(models, id) !== undefined) ?? HOST_MODELS[0];
+    } else if (!codexModel(models, model)) {
+        throw new Error(`Pi's ChatGPT model list has no relay model ${JSON.stringify(model)}. Choose another relay model.`);
+    }
+    const thinking = relay.thinking ?? AUTO_THINKING[relay.mode];
+    // Pi names "none" "off". A level that the map sets to null is one that the model does not support.
+    const levels = (codexModel(models, model) as { thinkingLevelMap?: Record<string, string | null | undefined> } | undefined)?.thinkingLevelMap;
+    const mapped = levels?.[thinking === "none" ? "off" : thinking];
+    if (mapped === null) {
+        if (relay.thinking === undefined) return { model };
+        throw new Error(`The relay model ${model} does not support the thinking level ${thinking}.`);
+    }
+    return { model, effort: typeof mapped === "string" ? mapped : thinking };
 }
 
 /** The error for a stopped or timed-out request, or undefined while it runs. */
@@ -224,6 +272,10 @@ function resetSeconds(error: Record<string, unknown> | undefined, retryAfter: st
 function upstreamError(error: Record<string, unknown> | undefined, retryAfter: string | null, status?: number): Error {
     const code = safeCode(error?.code);
     const type = safeCode(error?.type);
+    const param = safeCode(error?.param);
+    if (param && RELAY_PARAMS.has(param)) {
+        return new Error(`The image server refused the ${param} value. Check the relay options of the call and OpenAI Image settings. Only Codex LB servers accept them.`);
+    }
     const wait = resetSeconds(error, retryAfter, Date.now());
     const after = wait === undefined ? "" : ` It resets in about ${waitText(wait)}.`;
     if ((code && QUOTA_CODES.has(code)) || (type && QUOTA_CODES.has(type))) {
@@ -303,7 +355,12 @@ async function send(url: URL | string, init: RequestInit, signal: AbortSignal, r
         throw abortError(signal) ?? new Error(unreachable);
     }
     if (response.ok) return response;
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 403) {
+        const code = safeCode((await errorBody(response, signal))?.code);
+        if (code && RELAY_REFUSED.has(code)) throw new Error("The API key may not use gpt-image-2, the relay model, or the relay thinking level. Check its allowed models and efforts.");
+        throw new Error(refused);
+    }
+    if (response.status === 401) {
         await response.body?.cancel().catch(() => {});
         throw new Error(refused);
     }
@@ -336,18 +393,20 @@ function imageTool(options: ImageOptions, edit: boolean): Record<string, unknown
     };
 }
 
-export function codexRequestBody(model: string, options: ImageOptions, images: InputImage[], mask: InputImage | undefined) {
+export function codexRequestBody(relay: { mode: PromptMode; model: string; effort?: string }, options: ImageOptions, images: InputImage[],
+    mask: InputImage | undefined) {
     const edit = images.length > 0;
     const attached = [...images, ...(mask ? [mask] : [])].map((image) => ({
         type: "input_image",
         image_url: `data:${image.mimeType};base64,${Buffer.from(image.bytes).toString("base64")}`,
     }));
     return {
-        model,
-        instructions: INSTRUCTIONS,
+        model: relay.model,
+        instructions: INSTRUCTIONS[relay.mode],
         input: [{ type: "message", role: "user", content: [{ type: "input_text", text: mask ? `${options.prompt}${MASK_HINT}` : options.prompt }, ...attached] }],
         tools: [imageTool(options, edit)],
         tool_choice: { type: "image_generation" },
+        ...(relay.effort === undefined ? {} : { reasoning: { effort: relay.effort } }),
         store: false,
         stream: true,
         include: [],
@@ -435,7 +494,7 @@ async function codexImage(login: { token: Secret; accountId: string }, body: obj
 
 // Image server: the OpenAI-compatible Images API, as Codex LB serves it.
 
-export function serverGenerationBody(options: ImageOptions) {
+export function serverGenerationBody(options: ImageOptions, relay: Relay) {
     return {
         model: IMAGE_MODEL,
         prompt: options.prompt,
@@ -445,12 +504,16 @@ export function serverGenerationBody(options: ImageOptions) {
         ...(options.background === undefined ? {} : { background: options.background }),
         ...(options.output_format === undefined ? {} : { output_format: options.output_format }),
         ...(options.output_compression === undefined ? {} : { output_compression: options.output_compression }),
+        // Send only what differs from Codex LB's defaults, so a server without the relay options still works by default.
+        ...(relay.mode === "verbatim" ? {} : { prompt_mode: relay.mode }),
+        ...(relay.model === undefined ? {} : { relay_model: relay.model }),
+        ...(relay.thinking === undefined ? {} : { relay_reasoning_effort: relay.thinking }),
     };
 }
 
-export function serverEditForm(options: ImageOptions, images: InputImage[], mask: InputImage | undefined): FormData {
+export function serverEditForm(options: ImageOptions, relay: Relay, images: InputImage[], mask: InputImage | undefined): FormData {
     const form = new FormData();
-    for (const [name, value] of Object.entries(serverGenerationBody(options))) form.append(name, String(value));
+    for (const [name, value] of Object.entries(serverGenerationBody(options, relay))) form.append(name, String(value));
     // The OpenAI SDK names one image `image` and several `image[]`.
     const field = images.length === 1 ? "image" : "image[]";
     for (const image of images) form.append(field, new Blob([Buffer.from(image.bytes)], { type: image.mimeType }), image.name);
@@ -648,19 +711,52 @@ export default async function createOpenAiImage(host: Host, web: Web) {
             description: "Optional. The base URL of an OpenAI-compatible Images API, ending in /v1. Without both a Server URL and an API key, images use your Pi Pocket ChatGPT sign-in.",
         },
         { name: "apiKey", label: "API key", type: "text", secret: true, description: "Sent only to the configured Server URL." },
+        {
+            name: "promptMode", label: "Prompt mode", type: "choice", default: "verbatim",
+            choices: [{ value: "verbatim", label: "Word for word" }, { value: "rewrite", label: "Rewrite first" }],
+            description: "The default for each image. Word for word sends Pi's prompt to the image model unchanged. Rewrite first lets the relay model study the input images and expand the prompt before it draws, as ChatGPT does.",
+        },
+        {
+            name: "relayModel", label: "Relay model", type: "text", placeholder: "gpt-6-luna",
+            description: "Optional. The default model that passes the prompt to the image model, such as gpt-6-sol. Empty: gpt-6-luna, or the next fallback that is available.",
+        },
+        {
+            name: "relayThinking", label: "Relay thinking", type: "choice", default: "auto",
+            choices: [
+                { value: "auto", label: "Auto (low, or medium to rewrite)" },
+                ...THINKING_LEVELS.map((level) => ({ value: level, label: level })),
+            ],
+            description: "The default reasoning effort of the relay model. Use more to rewrite complex prompts.",
+        },
     ]);
 
+    /** The relay for a call: its own choices first, then the settings. Unknown setting values count as unset. */
+    function relayFor(args: RelayOptions): Relay {
+        const settingMode = web.setting("promptMode");
+        const settingThinking = web.setting("relayThinking");
+        const mode = args.prompt_mode
+            ?? (PROMPT_MODES.includes(settingMode as PromptMode) ? settingMode as PromptMode : "verbatim");
+        const model = nonblank(args.relay_model) ?? nonblank(web.setting("relayModel"));
+        const thinking = args.relay_thinking
+            ?? (THINKING_LEVELS.includes(settingThinking as Thinking) ? settingThinking as Thinking : undefined);
+        return { mode, model, thinking };
+    }
+
     const options = {
-        prompt: str({ minLength: 1, maxLength: 32_000, description: "Write the full, detailed prompt. The tool sends your text word for word to the image model." }),
+        prompt: str({ minLength: 1, maxLength: 32_000, description: "Write the full, detailed prompt. In verbatim mode, the tool sends your text word for word to the image model. In rewrite mode, the relay model expands it first." }),
         size: opt(str({ maxLength: 11, description: "Output size: WIDTHxHEIGHT or auto (default). For edits, match the base image's aspect ratio unless the user requests another size or shape. Auto can change the shape." })),
         quality: opt(oneOf(["low", "medium", "high", "auto"], { description: "Use high for final images and faces, or low for quick drafts. Default auto." })),
         background: opt(oneOf(["auto", "opaque"], { description: "Default auto. gpt-image-2 cannot make a transparent background" })),
         output_format: opt(oneOf(["png", "jpeg", "webp"], { description: "Default png" })),
         output_compression: opt(int({ minimum: 0, maximum: 100, description: "0 to 100, for jpeg or webp only (default 100)" })),
+        prompt_mode: opt(oneOf(PROMPT_MODES, { description: "verbatim: send the prompt word for word. rewrite: the relay model studies the input images and expands the prompt before drawing; use it for short or vague requests. Default: the Prompt mode setting." })),
+        relay_model: opt(str({ minLength: 1, maxLength: 128, description: "The model that passes the prompt to the image model, such as gpt-6-sol. Default: the Relay model setting, else gpt-6-luna." })),
+        relay_thinking: opt(oneOf(THINKING_LEVELS, { description: "Reasoning effort of the relay model. Use more for complex rewrites. Default: the Relay thinking setting, else low (medium to rewrite)." })),
     };
 
-    async function run(args: ImageOptions & { images?: string[]; mask?: string }, api: ToolExecutionApi, context: Context) {
+    async function run(args: ImageOptions & RelayOptions & { images?: string[]; mask?: string }, api: ToolExecutionApi, context: Context) {
         checkOptions(args);
+        const relay = relayFor(args);
         const env = api.env;
         if (!env) throw new Error("This session has no folder to save the image in.");
         // The tool's own abort signal (Stop, shutdown) and a generous time limit: an image can take minutes.
@@ -687,12 +783,13 @@ export default async function createOpenAiImage(host: Host, web: Web) {
             if (!base) throw new Error("Set a valid HTTP or HTTPS Server URL without credentials, a query, or a fragment.");
             secret = key;
             generated = images.length
-                ? await serverImage(serverRoute(base, "edits"), key, serverEditForm(args, images, mask), signal)
-                : await serverImage(serverRoute(base, "generations"), key, JSON.stringify(serverGenerationBody(args)), signal);
+                ? await serverImage(serverRoute(base, "edits"), key, serverEditForm(args, relay, images, mask), signal)
+                : await serverImage(serverRoute(base, "generations"), key, JSON.stringify(serverGenerationBody(args, relay)), signal);
         } else {
+            const codex = codexRelay(api.models, relay);
             const login = await codexLogin(api.models, signal);
             secret = login.token;
-            generated = await codexImage(login, codexRequestBody(hostModel(api.models), args, images, mask), signal);
+            generated = await codexImage(login, codexRequestBody({ mode: relay.mode, ...codex }, args, images, mask), signal);
         }
 
         const format = imageType(generated.bytes);
