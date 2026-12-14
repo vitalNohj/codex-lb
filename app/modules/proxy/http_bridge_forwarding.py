@@ -46,6 +46,7 @@ _BRIDGE_UNSAFE_HEADER_NAMES = frozenset(
 _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.ACCEPT_ENCODING})
 _LEGACY_SIGNATURE_DELIMITER = "|"
 _OWNER_FORWARD_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_OWNER_FORWARD_ENCODE_SLICE_CHARS = 1024 * 1024
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
@@ -288,7 +289,7 @@ class HTTPBridgeOwnerClient:
                 raise
 
 
-def owner_forward_body(payload_dump: JsonObject) -> bytes:
+def owner_forward_body(payload_dump: JsonObject) -> bytearray:
     """Encode the owner-forward body as compact UTF-8 JSON.
 
     The owner replica applies the same whole-conversation ingress budget as
@@ -302,16 +303,27 @@ def owner_forward_body(payload_dump: JsonObject) -> bytes:
     string: CPython stores a whole ``str`` at the width of its widest
     character, so one emoji would make a near-128 MiB string of base64 image
     data occupy about 512 MiB. Each chunk here is one JSON token, so a long
-    ASCII image string stays one byte per character.
+    ASCII image string stays one byte per character. Each token is appended
+    to one ``bytearray`` as it is produced, so no per-token ``bytes`` objects
+    stay alive, and the buffer is posted as is, without a final copy.
+    Peak extra memory is therefore about the body size plus one token.
     """
 
-    encoder = _OWNER_FORWARD_JSON_ENCODER
+    body = bytearray()
     try:
-        return b"".join(chunk.encode("utf-8") for chunk in encoder.iterencode(payload_dump))
+        for chunk in _OWNER_FORWARD_JSON_ENCODER.iterencode(payload_dump):
+            if len(chunk) <= _OWNER_FORWARD_ENCODE_SLICE_CHARS:
+                body += chunk.encode("utf-8")
+                continue
+            # Slice a large token (an inline image) so its encoded copy never
+            # exists whole next to the token and the growing body.
+            for start in range(0, len(chunk), _OWNER_FORWARD_ENCODE_SLICE_CHARS):
+                body += chunk[start : start + _OWNER_FORWARD_ENCODE_SLICE_CHARS].encode("utf-8")
     except UnicodeEncodeError:
         # A lone surrogate from a JSON ``\ud800`` escape has no UTF-8 form;
         # keep it as an ASCII escape so the owner parses the same string.
-        return json.dumps(payload_dump, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        return bytearray(json.dumps(payload_dump, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+    return body
 
 
 def build_owner_forward_headers(

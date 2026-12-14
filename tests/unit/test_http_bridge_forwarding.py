@@ -1722,3 +1722,17 @@ def test_owner_forward_body_keeps_lone_surrogates_as_ascii_escapes() -> None:
 
     assert b"\\ud800" in body
     assert json.loads(body) == payload_dump
+
+
+def test_owner_forward_body_encodes_tokens_larger_than_one_slice() -> None:
+    image = "data:image/png;base64," + "A" * (3 * 1024 * 1024) + "é😀"
+    payload_dump: JsonObject = {
+        "model": "gpt-5.4",
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": image}]}],
+        "tools": [{"enum": [f"v{index}" for index in range(1000)]}],
+    }
+
+    body = owner_forward_body(payload_dump)
+
+    assert isinstance(body, bytearray)
+    assert body == json.dumps(payload_dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
