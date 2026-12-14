@@ -5739,7 +5739,7 @@ When a direct Responses WebSocket request fails closed because upstream rejects 
 
 ### Requirement: Responses HTTP ingress uses the expanded bounded budget
 
-HTTP requests to `/v1/responses` and `/backend-api/codex/responses`, including trailing-slash variants, MUST use the larger of the general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB) and the Responses body budget (`MAX_DECOMPRESSED_RESPONSES_BODY_BYTES`, 128 MiB) as both the raw-body and decompressed-body ingress budget. Both budgets are fixed application constants in `app/core/ingress_limits.py` and MUST NOT be operator-configurable; the Responses budget MUST remain 128 MiB and MUST be the same constant that seeds the downstream websocket `--ws-max-size` default.
+HTTP requests to `/v1/responses` and `/backend-api/codex/responses`, including trailing-slash variants, MUST use the larger of the general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB) and the whole-conversation body budget (`MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES`, 128 MiB) as both the raw-body and decompressed-body ingress budget. Both budgets are fixed application constants in `app/core/ingress_limits.py` and MUST NOT be operator-configurable; the Responses budget MUST remain 128 MiB and MUST be the same constant that seeds the downstream websocket `--ws-max-size` default.
 
 The trailing-slash variants MUST be hidden aliases of the canonical HTTP handlers rather than redirects, so streamed bodies receive the same admission, authorization, and route behavior.
 

@@ -30,11 +30,17 @@ The service MUST enforce the applicable request-body budget against actual raw b
 
 ### Requirement: HTTP ingress reuses existing budgets
 
-The service MUST use the fixed general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB, in `app/core/ingress_limits.py`) as the general raw and decompressed HTTP request-body budget. When an owning route capability defines a larger fixed budget (the Responses budget `MAX_DECOMPRESSED_RESPONSES_BODY_BYTES`, 128 MiB, in the same module), the ingress guard MUST use that route budget. Neither budget is operator-configurable; the HTTP ingress guard MUST NOT add a setting or change the fixed values.
+The service MUST use the fixed general HTTP body budget (`MAX_DECOMPRESSED_BODY_BYTES`, 32 MiB, in `app/core/ingress_limits.py`) as the general raw and decompressed HTTP request-body budget. When an owning route capability defines a larger fixed budget (the whole-conversation budget `MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES`, 128 MiB, in the same module), the ingress guard MUST use that route budget. The whole-conversation budget applies exactly to the routes whose clients resend the full conversation on each turn: `/v1/responses`, `/backend-api/codex/responses`, `/internal/bridge/responses`, and `/v1/chat/completions`, each with its trailing-slash variant. Sub-routes such as `/v1/responses/compact`, and uploads, images, transcriptions, files, embeddings, admin, and import routes MUST keep the general budget. Neither budget is operator-configurable; the HTTP ingress guard MUST NOT add a setting or change the fixed values.
 
 Route-specific budget and error-envelope selection MUST use the application-relative route path after removing any matching ASGI `root_path` prefix.
 
 The generic guard MUST apply to requests solely because they declare `multipart/form-data`; the client-declared media type MUST NOT grant an exemption. An owning route capability MAY define an exact method/path-scoped authorization-before-read contract and dedicated bounded multipart parser. Only unencoded multipart requests to that exact operation, or requests marked by its outer content-encoding gate, MAY bypass generic admission. The gate MUST identify its operation independently of the declared media type, remove the encoding and mark the scope as handled without consuming the body, and the exception MUST NOT apply to any other operation.
+
+#### Scenario: Whole-conversation chat request uses the larger budget
+
+- **WHEN** a request to `/v1/chat/completions` (or `/v1/chat/completions/`) is larger than 32 MiB but no larger than 128 MiB in both raw and decompressed form
+- **THEN** the ingress guards allow the request to continue to route handling
+- **AND** a raw or decompressed body above 128 MiB still returns HTTP 413 `payload_too_large`
 
 #### Scenario: Another HTTP path uses the general budget
 

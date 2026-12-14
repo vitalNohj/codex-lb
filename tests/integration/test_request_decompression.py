@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 from collections.abc import AsyncIterator
 
@@ -8,6 +9,7 @@ import zstandard as zstd
 from httpx import ASGITransport, AsyncByteStream, AsyncClient
 
 import app.core.middleware.request_body_limit as request_body_limit_module
+from app.core.ingress_limits import MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES
 
 pytestmark = pytest.mark.integration
 
@@ -92,6 +94,7 @@ async def test_uncompressed_chunked_typed_body_is_bounded(async_client, monkeypa
 @pytest.mark.asyncio
 async def test_proxy_raw_overflow_uses_openai_envelope_before_auth(async_client, monkeypatch):
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 32)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES", 32)
 
     response = await async_client.post(
         "/v1/chat/completions",
@@ -130,7 +133,7 @@ async def test_proxy_malformed_compression_uses_openai_envelope(async_client, mo
 @pytest.mark.asyncio
 async def test_trailing_slash_responses_route_bounds_chunked_body_without_redirect(async_client, monkeypatch):
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 8)
-    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 32)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES", 32)
 
     response = await async_client.post(
         "/v1/responses/",
@@ -147,7 +150,7 @@ async def test_trailing_slash_responses_route_bounds_chunked_body_without_redire
 @pytest.mark.asyncio
 async def test_aliased_responses_budget_preserves_real_proxy_authorization(app_instance, monkeypatch):
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", 8)
-    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", 256)
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES", 256)
     body = json.dumps(
         {
             "model": "gpt-5.1",
@@ -167,3 +170,122 @@ async def test_aliased_responses_budget_preserves_real_proxy_authorization(app_i
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_api_key"
+
+
+_MIB = 1024 * 1024
+
+
+def _chat_completions_body(size: int) -> bytes:
+    """A whole-history chat turn padded with one inline image to exactly ``size`` bytes."""
+
+    prefix = (
+        b'{"model":"gpt-5.1","messages":[{"role":"user","content":[{"type":"image_url",'
+        b'"image_url":{"url":"data:image/png;base64,'
+    )
+    suffix = b'"}}]}]}'
+    padding = size - len(prefix) - len(suffix)
+    assert padding > 0
+    return prefix + b"A" * padding + suffix
+
+
+async def _post_as_remote_client(app_instance, path: str, *, content, headers: dict[str, str]):
+    """Post from a non-loopback client so proxy authorization runs after the body is read."""
+
+    async with app_instance.router.lifespan_context(app_instance):
+        transport = ASGITransport(app=app_instance, client=("203.0.113.11", 50001))
+        async with AsyncClient(transport=transport, base_url="http://lb.example") as remote_client:
+            return await remote_client.post(path, content=content, headers=headers)
+
+
+def _assert_payload_too_large(response) -> None:
+    assert response.status_code == 413
+    assert response.json()["error"] == {
+        "message": "Request body exceeds the maximum allowed size",
+        "type": "invalid_request_error",
+        "code": "payload_too_large",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/chat/completions/"])
+@pytest.mark.parametrize("encoding", [None, "gzip"])
+async def test_chat_completions_admits_whole_conversation_body_above_general_budget(
+    app_instance,
+    path: str,
+    encoding: str | None,
+):
+    body = _chat_completions_body(40 * _MIB)
+    assert MAX_DECOMPRESSED_BODY_BYTES < len(body) < MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES
+    headers = {"Content-Type": "application/json"}
+    content = body
+    if encoding == "gzip":
+        content = gzip.compress(body, compresslevel=1)
+        headers["Content-Encoding"] = "gzip"
+
+    response = await _post_as_remote_client(app_instance, path, content=content, headers=headers)
+
+    # The body cleared both ingress guards and FastAPI parsed it; the request
+    # then stops at proxy authorization instead of the 413 limit guard.
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_rejects_declared_body_above_whole_conversation_budget(app_instance):
+    body = _chat_completions_body(MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES + 1)
+
+    response = await _post_as_remote_client(
+        app_instance,
+        "/v1/chat/completions",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+
+    _assert_payload_too_large(response)
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_rejects_chunked_body_above_whole_conversation_budget(app_instance):
+    chunk = b"A" * (8 * _MIB)
+    chunks = [chunk] * (MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES // len(chunk)) + [b"A"]
+
+    response = await _post_as_remote_client(
+        app_instance,
+        "/v1/chat/completions",
+        content=_ChunkedBody(*chunks),
+        headers={"Content-Type": "application/json"},
+    )
+
+    _assert_payload_too_large(response)
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_rejects_gzip_body_expanding_above_whole_conversation_budget(app_instance):
+    body = _chat_completions_body(MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES + 1)
+    compressed = gzip.compress(body, compresslevel=1)
+    assert len(compressed) < MAX_DECOMPRESSED_BODY_BYTES
+
+    response = await _post_as_remote_client(
+        app_instance,
+        "/v1/chat/completions",
+        content=compressed,
+        headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+    )
+
+    _assert_payload_too_large(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/embeddings", "/v1/responses/compact", "/v1/images/generations"])
+@pytest.mark.parametrize("encoding", [None, "gzip"])
+async def test_other_paths_keep_general_budget(app_instance, path: str, encoding: str | None):
+    body = _chat_completions_body(MAX_DECOMPRESSED_BODY_BYTES + 1)
+    headers = {"Content-Type": "application/json"}
+    content = body
+    if encoding == "gzip":
+        content = gzip.compress(body, compresslevel=1)
+        headers["Content-Encoding"] = "gzip"
+
+    response = await _post_as_remote_client(app_instance, path, content=content, headers=headers)
+
+    _assert_payload_too_large(response)

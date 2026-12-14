@@ -23,9 +23,15 @@ from app.main import create_app
 pytestmark = pytest.mark.unit
 
 
-def _configure_limits(monkeypatch: pytest.MonkeyPatch, *, general: int, responses: int | None = None) -> None:
+def _configure_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    general: int,
+    responses: int | None = None,
+) -> None:
     monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_BODY_BYTES", general)
-    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_RESPONSES_BODY_BYTES", responses or general)
+    whole_conversation = responses or general
+    monkeypatch.setattr(request_body_limit_module, "MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES", whole_conversation)
 
 
 def _http_scope(
@@ -246,13 +252,18 @@ async def test_oversize_uses_path_family_error_envelope(
 
 
 @pytest.mark.asyncio
-async def test_responses_paths_use_larger_budget_including_trailing_slash(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_whole_conversation_paths_use_larger_budget_including_trailing_slash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _configure_limits(monkeypatch, general=5, responses=8)
     for path in (
         "/v1/responses",
         "/v1/responses/",
         "/backend-api/codex/responses",
         "/backend-api/codex/responses/",
+        "/internal/bridge/responses",
+        "/v1/chat/completions",
+        "/v1/chat/completions/",
     ):
         inner = _BodyConsumer()
         sent = await _run_direct(
@@ -262,6 +273,32 @@ async def test_responses_paths_use_larger_budget_including_trailing_slash(monkey
         )
         assert inner.chunks == [b"12345678"]
         assert sent[0]["status"] == 204
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/responses/compact",
+        "/backend-api/codex/responses/compact",
+        "/v1/embeddings",
+        "/v1/images/generations",
+        "/v1/audio/transcriptions",
+        "/backend-api/files",
+        "/api/settings",
+    ],
+)
+@pytest.mark.asyncio
+async def test_other_paths_keep_general_budget(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    _configure_limits(monkeypatch, general=5, responses=8)
+    inner = _BodyConsumer()
+    sent = await _run_direct(
+        RequestBodyLimitMiddleware(inner),
+        _http_scope(path),
+        _request_messages(b"123456"),
+    )
+
+    assert inner.chunks == []
+    assert sent[0]["status"] == 413
 
 
 @pytest.mark.asyncio
