@@ -45,6 +45,7 @@ _BRIDGE_UNSAFE_HEADER_NAMES = frozenset(
 )
 _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.ACCEPT_ENCODING})
 _LEGACY_SIGNATURE_DELIMITER = "|"
+_OWNER_FORWARD_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
@@ -296,10 +297,17 @@ def owner_forward_body(payload_dump: JsonObject) -> bytes:
     separator spaces, so a turn admitted near the budget could be refused with
     413 only when it is routed to another replica. Compact UTF-8 keeps the
     re-serialized body close to the client's own encoding.
+
+    The body is encoded chunk by chunk instead of through one ``json.dumps``
+    string: CPython stores a whole ``str`` at the width of its widest
+    character, so one emoji would make a near-128 MiB string of base64 image
+    data occupy about 512 MiB. Each chunk here is one JSON token, so a long
+    ASCII image string stays one byte per character.
     """
 
+    encoder = _OWNER_FORWARD_JSON_ENCODER
     try:
-        return json.dumps(payload_dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return b"".join(chunk.encode("utf-8") for chunk in encoder.iterencode(payload_dump))
     except UnicodeEncodeError:
         # A lone surrogate from a JSON ``\ud800`` escape has no UTF-8 form;
         # keep it as an ASCII escape so the owner parses the same string.
