@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from aiohttp.client_reqrep import ConnectionKey
 from app.core.clients.proxy import ProxyResponseError
 from app.core.config.settings import get_settings
 from app.core.openai.requests import ResponsesRequest
+from app.core.types import JsonObject
 from app.modules.api_keys.service import ApiKeyUsageReservationData
 from app.modules.proxy.http_bridge_forwarding import (
     HTTP_BRIDGE_AFFINITY_KEY_HEADER,
@@ -42,6 +44,7 @@ from app.modules.proxy.http_bridge_forwarding import (
     _owner_forward_timeout,
     _OwnerForwardStreamTimeoutError,
     build_owner_forward_headers,
+    owner_forward_body,
     parse_forwarded_request,
 )
 from tests.simulation.virtual_time import VirtualClock, VirtualScheduler
@@ -1182,7 +1185,10 @@ async def test_owner_forward_allows_json_content_type_for_internal_post(
 
         def post(self, url: str, **kwargs: object) -> FakeResponse:
             captured["headers"] = kwargs.get("headers")
-            captured["json"] = kwargs.get("json")
+            body = kwargs.get("data")
+            assert isinstance(body, aiohttp.BytesPayload)
+            assert body.content_type == "application/json"
+            captured["json"] = json.loads(body.decode())
             captured["skip_auto_headers"] = kwargs.get("skip_auto_headers")
             return FakeResponse()
 
@@ -1694,3 +1700,25 @@ async def test_iter_sse_event_blocks_receive_timeout_is_scheduler_owned() -> Non
     await scheduler.cancel_owned_tasks()
     assert scheduler.owned_tasks == frozenset()
     assert scheduler.pending_timers == 0
+
+
+def test_owner_forward_body_is_compact_utf8_json() -> None:
+    payload_dump: JsonObject = {"model": "gpt-5.4", "input": [{"role": "user", "content": "日本語の画像 é"}]}
+
+    body = owner_forward_body(payload_dump)
+
+    assert body == '{"model":"gpt-5.4","input":[{"role":"user","content":"日本語の画像 é"}]}'.encode()
+    assert json.loads(body) == payload_dump
+    # aiohttp's default ``json=`` encoding escapes non-ASCII and adds spaces,
+    # so the owner replica could see a body larger than the one the origin
+    # admitted under the same ingress budget.
+    assert len(body) < len(json.dumps(payload_dump).encode())
+
+
+def test_owner_forward_body_keeps_lone_surrogates_as_ascii_escapes() -> None:
+    payload_dump: JsonObject = {"model": "gpt-5.4", "input": "broken \ud800 surrogate"}
+
+    body = owner_forward_body(payload_dump)
+
+    assert b"\\ud800" in body
+    assert json.loads(body) == payload_dump

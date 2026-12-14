@@ -198,11 +198,11 @@ class HTTPBridgeOwnerClient:
             on_response_wait()
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             request_url = f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}"
-            request_payload = payload.model_dump_for_forwarding()
+            request_body = owner_forward_body(payload.model_dump_for_forwarding())
             request_headers = build_owner_forward_headers(headers=headers, payload=payload, context=context)
             request_context = session.post(
                 request_url,
-                json=request_payload,
+                data=aiohttp.BytesPayload(request_body, content_type="application/json"),
                 headers=request_headers,
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             )
@@ -285,6 +285,25 @@ class HTTPBridgeOwnerClient:
                     # the owner; origin must not release or replay.
                     on_request_dispatched()
                 raise
+
+
+def owner_forward_body(payload_dump: JsonObject) -> bytes:
+    """Encode the owner-forward body as compact UTF-8 JSON.
+
+    The owner replica applies the same whole-conversation ingress budget as
+    the public route that admitted the turn. aiohttp's default ``json.dumps``
+    escapes every non-ASCII character (up to 6x for CJK text) and adds
+    separator spaces, so a turn admitted near the budget could be refused with
+    413 only when it is routed to another replica. Compact UTF-8 keeps the
+    re-serialized body close to the client's own encoding.
+    """
+
+    try:
+        return json.dumps(payload_dump, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        # A lone surrogate from a JSON ``\ud800`` escape has no UTF-8 form;
+        # keep it as an ASCII escape so the owner parses the same string.
+        return json.dumps(payload_dump, ensure_ascii=True, separators=(",", ":")).encode("ascii")
 
 
 def build_owner_forward_headers(
