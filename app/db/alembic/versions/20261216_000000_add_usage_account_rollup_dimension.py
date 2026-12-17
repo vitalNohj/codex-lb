@@ -16,6 +16,11 @@ Adding a primary-key column rebuilds both tables on SQLite (batch mode); the
 tables hold one row per hour or day and dimension group, so the copy is
 small.
 
+Stop old replicas first: earlier releases upsert these tables on the old
+key, which no longer matches a unique constraint, so their writes fail (and
+roll back, losing nothing) until they stop. See
+docs/deployment/kubernetes.md.
+
 Revision ID: 20261216_000000_add_usage_account_rollup_dimension
 Revises: 20261104_000000_retry_unpriced_external_prices
 Create Date: 2026-12-16
