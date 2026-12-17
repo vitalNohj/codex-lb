@@ -90,8 +90,17 @@ async def _folded_usage_account(session: AsyncSession, group: tuple, log: Reques
     row the backfill left whole under ``unattributed``. Exactly one row gets
     the cost, so it is never counted twice."""
     identity = usage_account_identity(log.account_id, log.source, log.sidecar_provider, log.sidecar_auth_index)
-    present = set((await session.scalars(select(RequestUsageHourlyRollup.usage_account).where(*group))).all())
-    for candidate in (identity, USAGE_ACCOUNT_PENDING, USAGE_ACCOUNT_UNATTRIBUTED):
+    candidates = (identity, USAGE_ACCOUNT_PENDING, USAGE_ACCOUNT_UNATTRIBUTED)
+    present = set(
+        (
+            await session.scalars(
+                select(RequestUsageHourlyRollup.usage_account).where(
+                    *group, RequestUsageHourlyRollup.usage_account.in_(candidates)
+                )
+            )
+        ).all()
+    )
+    for candidate in candidates:
         if candidate in present:
             return candidate
     return None

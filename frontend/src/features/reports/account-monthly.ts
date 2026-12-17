@@ -50,3 +50,13 @@ export function groupByUsageAccount(data: UsageAccountMonthlyEntry[]): AccountMo
     (left, right) => right.costUsd - left.costUsd || right.requests - left.requests || left.name.localeCompare(right.name),
   );
 }
+
+const FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+/** One CSV cell. Text that a spreadsheet would read as a formula (a leading
+ * `=`, `+`, `-`, `@`, tab or carriage return) gets a leading apostrophe so it
+ * stays a label; numbers stay numeric. Then the usual quoting applies. */
+export function csvCell(value: string | number): string {
+  const text = typeof value === "number" ? String(value) : FORMULA_PREFIX.test(value) ? `'${value}` : value;
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}

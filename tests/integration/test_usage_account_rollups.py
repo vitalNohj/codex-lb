@@ -37,6 +37,7 @@ from app.modules.accounts.usage_accounts import (
 )
 from app.modules.accounts.usage_rollup import USAGE_ACCOUNT_BACKFILL_COMPLETE
 from app.modules.accounts.usage_time_rollup import (
+    _HOURLY_KEY_COLUMNS,
     _HOURLY_MEASURE_COLUMNS,
     DAILY_BUCKET_SECONDS,
     DIMENSION_SENTINEL,
@@ -55,7 +56,9 @@ from app.modules.accounts.usage_time_rollup import (
     usage_account_expr,
     usage_account_identity,
 )
+from app.modules.claude_sidecar.quota import SidecarAuthQuota, SidecarQuotaSnapshot, snapshot_to_json
 from app.modules.request_logs.cost_backfill import backfill_missing_costs
+from app.modules.settings.repository import SettingsRepository
 
 pytestmark = pytest.mark.integration
 
@@ -468,8 +471,8 @@ async def test_reports_api_lists_each_sidecar_sign_in(async_client, db_setup):
                 _log("o1", day + timedelta(minutes=3), source="openrouter_sidecar", cost=0.5),
             ]
         )
-        session.add_all(_events(day, "aaaa1111bbbb2222", "claude-opus-5", 1, source="me@example.com"))
         await session.commit()
+    await _set_sidecar_snapshot([("aaaa1111bbbb2222", "claude", "me@example.com", "claude-me.json")])
     await run_hourly_fold_pass()
     await run_daily_fold_pass()
 
@@ -507,6 +510,143 @@ async def test_reports_api_lists_each_sidecar_sign_in(async_client, db_setup):
         "outputTokens",
         "reasoningTokens",
         "costUsd",
+    }
+
+
+async def test_sidecar_labels_use_only_the_snapshot_email(db_setup):
+    """A sign-in is named by the email CLIProxyAPI reports for it. Auth file
+    names, non-email values and usage-event sources are never used: they
+    are free-form and can hold credential material."""
+    from app.modules.accounts.usage_accounts import describe_usage_accounts
+
+    async with SessionLocal() as session:
+        session.add_all(_events(utcnow(), "cccc3333dddd4444", "claude-opus-5", 1, source="sk-ant-secret-token"))
+        await session.commit()
+    await _set_sidecar_snapshot(
+        [
+            ("aaaa1111bbbb2222", "claude", "me@example.com", "claude-me.json"),
+            ("eeee5555ffff6666", "xai", None, "sk-xai-secret.json"),
+            ("cccc3333dddd4444", "claude", "sk-ant-not-an-email", "claude-b.json"),
+        ]
+    )
+    async with SessionLocal() as session:
+        labels = await describe_usage_accounts(session, [_CLAUDE_A, _CLAUDE_B, _XAI])
+    assert labels[_CLAUDE_A].name == "me@example.com (Claude)"
+    assert labels[_CLAUDE_B].name == "Claude sign-in cccc3333"
+    assert labels[_XAI].name == "xAI sign-in eeee5555"
+
+
+async def test_backfill_events_never_reuse_traffic_resolved_from_raw(db_setup):
+    """Events of a day reaching into the raw window are not used: the raw
+    split already resolves that day's sidecar traffic, so its events must not
+    also attribute an unrelated pending row (here OpenRouter traffic of the
+    same model in an hour whose raw rows are gone)."""
+    hour = floor_to_hour(utcnow() - timedelta(days=3)).replace(hour=12)
+    h = epoch_seconds(hour)
+    async with SessionLocal() as session:
+        # Retained raw starts at 12:00; its one request is served by sign-in A.
+        session.add(_log("s1", hour + timedelta(minutes=1), **_claude_a(), cost=1.0))
+        session.add_all(_events(hour + timedelta(minutes=1), "aaaa1111bbbb2222", "claude-opus-5", 1))
+        await session.commit()
+    await run_hourly_fold_pass()
+    await run_daily_fold_pass()
+    await _make_pending()
+    # A pending OpenRouter row of the same model, at 03:00 the same day,
+    # whose raw rows retention already removed.
+    async with SessionLocal() as session:
+        await RequestUsageTimeRollupRepository(session).add_hourly(
+            [_hourly(h - 9 * 3600, "cc/claude-opus-5", requests=1, cost=5.0)]
+        )
+        await session.commit()
+
+    await _run_backfill()
+
+    totals = await _by_usage_account(RequestUsageHourlyRollup)
+    assert totals == {_CLAUDE_A: (1, 1.0), USAGE_ACCOUNT_UNATTRIBUTED: (1, 5.0)}
+
+
+async def test_backfill_splits_pending_daily_row_beside_resolved_rows(db_setup):
+    """An upgrade mid-day leaves a pending and a resolved daily row for the
+    same group. The pending row is split from only the hours it holds."""
+    day = floor_to_day(utcnow() - timedelta(days=3))
+    d = epoch_seconds(day)
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                _log("s1", day + timedelta(hours=1), **_claude_a(), cost=1.0),
+                _log("s2", day + timedelta(hours=2), **_claude_b(), cost=2.0),
+                _log("s3", day + timedelta(hours=20), **_claude_a(), cost=4.0),
+            ]
+        )
+        await session.commit()
+    await run_hourly_fold_pass()
+    await _make_pending()
+    async with SessionLocal() as session:
+        # Hours after the upgrade were folded with their identity.
+        await session.execute(
+            update(RequestUsageHourlyRollup)
+            .where(RequestUsageHourlyRollup.bucket_epoch == d + 20 * 3600)
+            .values(usage_account=_CLAUDE_A)
+        )
+        await session.commit()
+        hourly = [
+            HourlyUsageRollupRow(*row)
+            for row in (
+                await session.execute(
+                    select(
+                        *(
+                            getattr(RequestUsageHourlyRollup, column)
+                            for column in (*_HOURLY_KEY_COLUMNS, *_HOURLY_MEASURE_COLUMNS)
+                        )
+                    )
+                )
+            ).all()
+        ]
+        # The daily fold merges the pending hours into one pending row and
+        # writes the resolved hour as its own row.
+        await RequestUsageTimeRollupRepository(session).add_daily(_daily_from(hourly))
+        await session.commit()
+    await _set_state(hourly=floor_to_hour(utcnow() - timedelta(hours=3)), daily=floor_to_day(utcnow()))
+
+    await _run_backfill()
+
+    assert await _by_usage_account(RequestUsageDailyRollup) == {_CLAUDE_A: (2, 5.0), _CLAUDE_B: (1, 2.0)}
+    assert await _by_usage_account(RequestUsageHourlyRollup) == {_CLAUDE_A: (2, 5.0), _CLAUDE_B: (1, 2.0)}
+
+
+async def test_cost_backfill_reaches_the_row_of_a_partly_pruned_hour(db_setup):
+    """In the first retained hour, retention can remove part of a group's
+    raw rows. The backfill keeps that row whole (no event attribution inside
+    the raw window), so the late cost repair still finds the row that
+    counted the surviving request."""
+    hour = floor_to_hour(utcnow() - timedelta(days=3))
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                _log("gone", hour + timedelta(minutes=1), source="claude_sidecar", cost=1.0, model="gpt-5.1"),
+                _log("kept", hour + timedelta(minutes=30), source="claude_sidecar", cost=None, model="gpt-5.1"),
+            ]
+        )
+        session.add_all(_events(hour + timedelta(minutes=1), "aaaa1111bbbb2222", "gpt-5.1", 2))
+        await session.commit()
+    await run_hourly_fold_pass()
+    await _make_pending()
+    async with SessionLocal() as session:
+        await session.execute(RequestLog.__table__.delete().where(RequestLog.request_id == "gone"))
+        await session.commit()
+
+    await _run_backfill()
+    assert await _by_usage_account(RequestUsageHourlyRollup) == {USAGE_ACCOUNT_UNATTRIBUTED: (2, 1.0)}
+
+    async with SessionLocal() as session:
+        batch = await backfill_missing_costs(session)
+    assert batch.updated == 1
+    async with SessionLocal() as session:
+        repaired = (
+            await session.execute(select(RequestLog.cost_usd).where(RequestLog.request_id == "kept"))
+        ).scalar_one()
+    assert await _by_usage_account(RequestUsageHourlyRollup) == {
+        USAGE_ACCOUNT_UNATTRIBUTED: (2, pytest.approx(1.0 + repaired))
     }
 
 
@@ -642,6 +782,35 @@ def _daily(day_epoch: int, model: str, *, requests: int, cost: float) -> DailyUs
         cost_usd=cost,
         cost_count=requests,
     )
+
+
+async def _set_sidecar_snapshot(auths: list[tuple[str, str, str | None, str]]) -> None:
+    snapshot = SidecarQuotaSnapshot(
+        checked_at=utcnow(),
+        status="healthy",
+        message=None,
+        accounts=tuple(
+            SidecarAuthQuota(
+                name=name,
+                auth_index=auth_index,
+                email=email,
+                status="ok",
+                status_message=None,
+                disabled=False,
+                unavailable=False,
+                quota_exceeded=False,
+                next_recover_at=None,
+                model_states=(),
+                success=0,
+                failed=0,
+                last_refresh=None,
+                provider=provider,
+            )
+            for auth_index, provider, email, name in auths
+        ),
+    )
+    async with SessionLocal() as session:
+        await SettingsRepository(session).update(claude_sidecar_quota_state_json=snapshot_to_json(snapshot))
 
 
 def _daily_from(rows: list[HourlyUsageRollupRow]) -> list[DailyUsageRollupRow]:

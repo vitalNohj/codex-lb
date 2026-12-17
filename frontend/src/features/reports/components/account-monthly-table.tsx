@@ -4,7 +4,7 @@ import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { usePrivacyStore } from "@/hooks/use-privacy";
-import { groupByUsageAccount, type AccountMonthlyMeasures } from "../account-monthly";
+import { csvCell, groupByUsageAccount, type AccountMonthlyMeasures } from "../account-monthly";
 import type { UsageAccountKind, UsageAccountMonthlyEntry } from "../schemas";
 import { formatCurrency } from "@/utils/formatters";
 
@@ -146,11 +146,6 @@ function MeasureCells({ measures }: { measures: AccountMonthlyMeasures }) {
   );
 }
 
-function csvCell(value: string | number): string {
-  const text = String(value);
-  return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-}
-
 function exportCSV(rows: UsageAccountMonthlyEntry[], t: TFunction) {
   const headers = [
     t("reports.accountMonthly.csvColumns.month"),
@@ -180,7 +175,7 @@ function exportCSV(rows: UsageAccountMonthlyEntry[], t: TFunction) {
       row.cachedInputTokens,
       row.outputTokens,
       row.reasoningTokens,
-      row.costUsd.toFixed(4),
+      Number(row.costUsd.toFixed(4)),
     ]
       .map(csvCell)
       .join(","),

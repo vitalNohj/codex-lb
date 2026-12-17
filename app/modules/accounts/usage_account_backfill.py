@@ -13,22 +13,24 @@ Per pending row, in order:
 
 1. A Codex row (``account_id`` set) is its account.
 2. A NULL-account hourly row inside the raw window is re-derived from raw:
-   the raw rows of that exact (hour, dimensions) group are split by
-   identity. The split is used only when its measures equal the rollup row's
-   measures exactly (cost to a tight tolerance, with the rounding remainder
-   kept on the largest part), which proves the raw rows are the rows the
-   fold counted.
-3. Any other NULL-account, non-deleted row is attributed through
-   ``claude_sidecar_usage_events`` (CLIProxyAPI's own per-request log): when
-   every request of one model on one UTC day - or, failing that, one UTC
-   hour - was served by a single sign-in, and the event count equals the
-   rollup request count exactly, the rows go to that sign-in. The exact-count
-   rule refuses any group that mixes other traffic (OpenRouter, other
-   sign-ins) - checked against the raw window, it made no wrong attribution.
+   the raw rows of that exact (hour, dimensions) group, less what resolved
+   rows of the group already count, are split by identity. The split is
+   used only when its measures equal the rollup row's measures exactly
+   (cost to a tight tolerance, with the rounding remainder kept on the
+   largest part), which proves the raw rows are the rows the fold counted.
+3. A NULL-account, non-deleted row of an hour wholly before the raw window
+   is attributed through ``claude_sidecar_usage_events`` (CLIProxyAPI's own
+   per-request log): when every request of one model on one UTC day - or,
+   failing that, one UTC hour - was served by a single sign-in, and the
+   event count equals the rollup request count exactly, the rows go to that
+   sign-in. The exact-count rule refuses any group that mixes other traffic
+   (OpenRouter, other sign-ins); buckets that reach into the raw window are
+   never used, because part of their traffic is resolved from raw.
 4. Anything else stays whole under ``unattributed``.
 
 Daily rows are then split the way their (already attributed) hourly source
-rows are, when the hourly rows still sum exactly to the daily row; a daily
+rows are, less what resolved daily rows of the group already count, when
+that remainder sums exactly to the daily row; a daily
 row whose hours are gone (hourly retention) uses rules 1, 3 (day grain) and 4.
 
 Every step moves whole measures between identities of the same group and
@@ -182,15 +184,16 @@ async def backfill_usage_accounts(session: AsyncSession, start: datetime, end: d
     """Attribute every pending hourly and daily row in ``[start, end)``
     (hour-aligned bounds). The caller holds the fold-state lock and commits."""
     lo, hi = epoch_seconds(start), epoch_seconds(end)
-    events = await _EventIndex.load(session, start, end)
-    await _backfill_hourly(session, lo, hi, events)
+    raw_from = await _raw_hours_from(session)
+    events = await _EventIndex.load(session, start, end, before=raw_from)
+    await _backfill_hourly(session, lo, hi, events, raw_from)
     await _backfill_daily(session, lo, hi, events)
 
 
 # --- hourly ------------------------------------------------------------------
 
 
-async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, events: _EventIndex) -> None:
+async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, events: _EventIndex, raw_from: int | None) -> None:
     table = RequestUsageHourlyRollup
     columns = _HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS
     pending_filter = and_(
@@ -202,12 +205,15 @@ async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, events: _Eve
     ]
     if not rows:
         return
-    raw_from = await _raw_hours_from(session)
     null_rows = [row for row in rows if row.account_id == DIMENSION_SENTINEL]
     raw_rows = [row for row in null_rows if raw_from is not None and row.bucket_epoch >= raw_from]
     raw_split = await _raw_identity_split(session, raw_rows) if raw_rows else {}
-    # Rows the raw split cannot reproduce exactly (older than raw, or a
-    # partly pruned first hour) fall back to the usage events.
+    if raw_split:
+        # Raw rows a resolved row of the same group already counts are not
+        # part of the pending row.
+        raw_split = _without_resolved(raw_split, await _resolved_parts(session, table, table.bucket_epoch, lo, hi))
+    # Rows the raw split cannot reproduce exactly fall back to the usage
+    # events, which attribute only hours wholly before the raw window.
     unsplit = [
         row for row in null_rows if not _measures_match(_measures(row), _sum_parts(raw_split.get(_group_key(row))))
     ]
@@ -306,7 +312,13 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, events: _Even
     ]
     if not rows:
         return
-    hourly_split = await _hourly_identity_split(session, lo, hi)
+    # The pending daily row holds only the hourly contributions that no
+    # resolved daily row of the same group already counts (an upgrade that
+    # lands mid-day leaves both).
+    hourly_split = _without_resolved(
+        await _hourly_identity_split(session, lo, hi),
+        await _resolved_parts(session, table, table.day_epoch, lo, hi),
+    )
     unmatched = [
         row for row in rows if not _measures_match(_measures(row), _sum_parts(hourly_split.get(_group_key(row))))
     ]
@@ -351,6 +363,63 @@ async def _hourly_identity_split(session: AsyncSession, lo: int, hi: int) -> dic
 
 
 # --- shared ------------------------------------------------------------------
+
+
+async def _resolved_parts(
+    session: AsyncSession, table, bucket_column, lo: int, hi: int
+) -> dict[tuple, dict[str, list]]:
+    """Measures of the already-resolved rows of ``[lo, hi)`` per group and
+    identity (unique by the primary key)."""
+    columns = (_HOURLY_KEY_COLUMNS if table is RequestUsageHourlyRollup else _DAILY_KEY_COLUMNS) + (
+        _HOURLY_MEASURE_COLUMNS
+    )
+    stmt = select(*(getattr(table, c) for c in columns)).where(
+        table.usage_account != USAGE_ACCOUNT_PENDING, bucket_column >= lo, bucket_column < hi
+    )
+    resolved: dict[tuple, dict[str, list]] = defaultdict(dict)
+    for row in (await session.execute(stmt)).all():
+        values = list(row)
+        resolved[tuple(values[:_USAGE_ACCOUNT_INDEX])][values[_USAGE_ACCOUNT_INDEX]] = values[_KEY_WIDTH:]
+    return resolved
+
+
+def _without_resolved(
+    split: dict[tuple, dict[str, list]], resolved: dict[tuple, dict[str, list]]
+) -> dict[tuple, dict[str, list]]:
+    """The source contributions left for each group's pending row: the split
+    minus what the group's resolved rows already hold. A group whose resolved
+    rows hold anything the source does not explain is dropped, so its pending
+    row is never split on that evidence."""
+    out: dict[tuple, dict[str, list]] = {}
+    for key, parts in split.items():
+        held = resolved.get(key)
+        if not held:
+            out[key] = parts
+            continue
+        if not held.keys() <= parts.keys():
+            continue
+        remaining: dict[str, list] = {}
+        consistent = True
+        for identity, measures in parts.items():
+            values = list(measures)
+            for index, value in enumerate(held.get(identity, ())):
+                values[index] -= value
+            if any(_negative(index, value) for index, value in enumerate(values)):
+                consistent = False
+                break
+            if not all(_zero(index, value) for index, value in enumerate(values)):
+                remaining[identity] = values
+        if consistent and remaining:
+            out[key] = remaining
+    return out
+
+
+def _negative(index: int, value) -> bool:
+    return value < -_COST_TOLERANCE * max(1.0, abs(value)) if index == _COST_INDEX else value < 0
+
+
+def _zero(index: int, value) -> bool:
+    return abs(value) <= _COST_TOLERANCE if index == _COST_INDEX else value == 0
 
 
 def _group_key(row) -> tuple:
@@ -420,13 +489,23 @@ def normalize_sidecar_model(model: str | None) -> str:
 
 class _EventIndex:
     """CLIProxyAPI usage events of a slice, counted per (bucket, normalized
-    model) and sign-in, at hour and day grain."""
+    model) and sign-in, at hour and day grain.
 
-    def __init__(self, hourly: dict[tuple[int, str], Counter], daily: dict[tuple[int, str], Counter]) -> None:
+    Only buckets that end at or before ``before`` (the first retained raw
+    hour) are used. Inside the raw window some of a bucket's traffic is
+    resolved from raw, so its events would also count toward unrelated
+    unresolved rows; and a row attributed there would hold retained requests
+    whose own identity differs, which the late cost repair could not find.
+    """
+
+    def __init__(
+        self, hourly: dict[tuple[int, str], Counter], daily: dict[tuple[int, str], Counter], before: int | None
+    ) -> None:
         self._grains = {HOURLY_BUCKET_SECONDS: hourly, DAILY_BUCKET_SECONDS: daily}
+        self._before = before
 
     @classmethod
-    async def load(cls, session: AsyncSession, start: datetime, end: datetime) -> _EventIndex:
+    async def load(cls, session: AsyncSession, start: datetime, end: datetime, *, before: int | None) -> _EventIndex:
         hourly: dict[tuple[int, str], Counter] = defaultdict(Counter)
         daily: dict[tuple[int, str], Counter] = defaultdict(Counter)
         event = ClaudeSidecarUsageEvent
@@ -444,7 +523,7 @@ class _EventIndex:
             normalized = normalize_sidecar_model(model)
             hourly[(epoch // HOURLY_BUCKET_SECONDS * HOURLY_BUCKET_SECONDS, normalized)][identity] += 1
             daily[(epoch // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS, normalized)][identity] += 1
-        return cls(hourly, daily)
+        return cls(hourly, daily, before)
 
     def attribute(self, rows: Sequence, *, bucket_seconds: int) -> dict[tuple, str]:
         """Sign-in of each non-deleted NULL-account row where the exact-count
@@ -464,6 +543,8 @@ class _EventIndex:
                 groups[(bucket, normalize_sidecar_model(row.model))].append(row)
             index = self._grains[grain]
             for group_key, members in groups.items():
+                if self._before is not None and group_key[0] + grain > self._before:
+                    continue
                 served = index.get(group_key)
                 if not served or len(served) != 1:
                     continue

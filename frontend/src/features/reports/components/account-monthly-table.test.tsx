@@ -1,7 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { groupByUsageAccount } from "../account-monthly";
+import { csvCell, groupByUsageAccount } from "../account-monthly";
 import type { UsageAccountMonthlyEntry } from "../schemas";
 import { AccountMonthlyTable } from "./account-monthly-table";
 
@@ -62,6 +62,20 @@ describe("groupByUsageAccount", () => {
     expect(codex.inputTokens).toBe(3_000);
     expect(codex.costUsd).toBe(12);
     expect(codex.months.map((month) => month.month)).toEqual(["2026-11", "2026-10"]);
+  });
+});
+
+describe("csvCell", () => {
+  it("keeps formula-leading text a label and numbers numeric", () => {
+    expect(csvCell("=HYPERLINK(\"x\")")).toBe(`"'=HYPERLINK(""x"")"`);
+    expect(csvCell("+1")).toBe("'+1");
+    expect(csvCell("-2")).toBe("'-2");
+    expect(csvCell("@sum")).toBe("'@sum");
+    expect(csvCell("\tcmd")).toBe("'\tcmd");
+    expect(csvCell("me@example.com")).toBe("me@example.com");
+    expect(csvCell("a,b")).toBe('"a,b"');
+    expect(csvCell(-1.5)).toBe("-1.5");
+    expect(csvCell(42)).toBe("42");
   });
 });
 
