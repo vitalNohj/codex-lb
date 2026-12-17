@@ -621,6 +621,118 @@ async def test_backfill_slices_are_capped_by_pending_rows(db_setup, monkeypatch)
     assert await _by_usage_account(RequestUsageDailyRollup) == expected
 
 
+async def test_backfill_pages_give_the_same_result_as_one_page(db_setup, monkeypatch):
+    """Keyset pages of one row each (hourly and daily, split, event and
+    fallback rows mixed) reach the same attribution as one page."""
+    import app.modules.accounts.usage_account_backfill as backfill_module
+
+    hour = floor_to_hour(utcnow() - timedelta(days=3))
+    old = floor_to_day(utcnow() - timedelta(days=200))
+    async with SessionLocal() as session:
+        await _seed_account(session, "acc_p")
+        session.add_all(
+            [
+                _log("c1", hour + timedelta(minutes=1), account_id="acc_p", cost=0.25),
+                _log("s1", hour + timedelta(minutes=2), **_claude_a(), cost=1.5),
+                _log("s2", hour + timedelta(minutes=3), **_claude_b(), cost=2.25),
+                _log("s3", hour + timedelta(hours=1), **_xai(), cost=0.5),
+            ]
+        )
+        await session.commit()
+    await run_hourly_fold_pass()
+    await run_daily_fold_pass()
+    await _make_pending()
+    old_rows = [
+        _hourly(epoch_seconds(old), "cc/claude-opus-5", requests=2, cost=2.0),
+        _hourly(epoch_seconds(old) + 3600, "z-ai/glm-5.3", requests=1, cost=0.5),
+    ]
+    async with SessionLocal() as session:
+        await RequestUsageTimeRollupRepository(session).add_hourly(old_rows)
+        await RequestUsageTimeRollupRepository(session).add_daily(_daily_from(old_rows))
+        session.add_all(_events(old + timedelta(minutes=5), "aaaa1111bbbb2222", "claude-opus-5", 2))
+        await session.commit()
+    await _reset_backfill_watermark()
+    monkeypatch.setattr(backfill_module, "BACKFILL_PAGE_ROWS", 1)
+
+    await _run_backfill()
+
+    assert await _pending_count() == 0
+    expected = {
+        "acc_p": (1, 0.25),
+        _CLAUDE_A: (3, 3.5),
+        _CLAUDE_B: (1, 2.25),
+        _XAI: (1, 0.5),
+        USAGE_ACCOUNT_UNATTRIBUTED: (1, 0.5),
+    }
+    assert await _by_usage_account(RequestUsageHourlyRollup) == expected
+    assert await _by_usage_account(RequestUsageDailyRollup) == expected
+
+
+async def test_backfill_keeps_a_group_past_the_identity_cap_whole(db_setup, monkeypatch):
+    """A group with more identities than a split may hold is never split on
+    partial evidence: it stays whole under unattributed."""
+    import app.modules.accounts.usage_account_backfill as backfill_module
+
+    hour = floor_to_hour(utcnow() - timedelta(days=3))
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                _log("s1", hour + timedelta(minutes=2), **_claude_a(), cost=1.0),
+                _log("s2", hour + timedelta(minutes=3), **_claude_b(), cost=2.0),
+                _log("s3", hour + timedelta(hours=1), **_claude_a(), cost=4.0),
+            ]
+        )
+        await session.commit()
+    await run_hourly_fold_pass()
+    await run_daily_fold_pass()
+    await _make_pending()
+    monkeypatch.setattr(backfill_module, "BACKFILL_MAX_GROUP_IDENTITIES", 1)
+
+    await _run_backfill()
+
+    # The 2-identity hour stays whole; the 1-identity hour is split. The
+    # daily group then holds 2 identities too, so it stays whole.
+    assert await _by_usage_account(RequestUsageHourlyRollup) == {
+        USAGE_ACCOUNT_UNATTRIBUTED: (2, 3.0),
+        _CLAUDE_A: (1, 4.0),
+    }
+    assert await _by_usage_account(RequestUsageDailyRollup) == {USAGE_ACCOUNT_UNATTRIBUTED: (3, 7.0)}
+
+
+async def test_backfill_event_keys_past_the_cap_stay_unattributed(db_setup, monkeypatch):
+    """The event pass decides at most BACKFILL_MAX_EVENT_KEYS keys per
+    slice; candidates of later keys stay whole under unattributed."""
+    import app.modules.accounts.usage_account_backfill as backfill_module
+
+    day = floor_to_day(utcnow() - timedelta(days=200))
+    d = epoch_seconds(day)
+    rows = [
+        _hourly(d, "cc/claude-opus-5", requests=1, cost=1.0),
+        _hourly(d + 3600, "cc/claude-sonnet-5", requests=1, cost=2.0),
+    ]
+    async with SessionLocal() as session:
+        await RequestUsageTimeRollupRepository(session).add_hourly(rows)
+        session.add_all(
+            [
+                *_events(day + timedelta(minutes=5), "aaaa1111bbbb2222", "claude-opus-5", 1),
+                *_events(day + timedelta(hours=1, minutes=5), "aaaa1111bbbb2222", "claude-sonnet-5", 1),
+            ]
+        )
+        session.add(_log("recent", utcnow() - timedelta(days=1), account_id=None, source="claude_sidecar"))
+        await session.commit()
+    await _set_state(hourly=floor_to_hour(utcnow() - timedelta(hours=3)), daily=floor_to_day(utcnow()))
+    # Each hourly row has a day key and an hour key: 2 keys keep only the
+    # first row's keys.
+    monkeypatch.setattr(backfill_module, "BACKFILL_MAX_EVENT_KEYS", 2)
+
+    await _run_backfill()
+
+    assert await _by_usage_account(RequestUsageHourlyRollup) == {
+        _CLAUDE_A: (1, 1.0),
+        USAGE_ACCOUNT_UNATTRIBUTED: (1, 2.0),
+    }
+
+
 async def test_backfill_splits_pending_daily_row_beside_resolved_rows(db_setup):
     """An upgrade mid-day leaves a pending and a resolved daily row for the
     same group. The pending row is split from only the hours it holds."""
