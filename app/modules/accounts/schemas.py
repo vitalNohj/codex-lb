@@ -118,6 +118,9 @@ class SidecarAuthAccount(DashboardModel):
     reset_at_primary: datetime | None = None
     reset_at_secondary: datetime | None = None
     confidence: str | None = None
+    # Lifetime request usage of this sign-in (its usage account, see
+    # `usage_time_rollup.usage_account_identity`), when it has any.
+    request_usage: AccountRequestUsage | None = None
 
 
 class AccountSummary(DashboardModel):

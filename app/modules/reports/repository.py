@@ -12,7 +12,8 @@ from app.core.retention.job import get_effective_retention
 from app.core.usage.logs import CANCELLED_STATUS, NON_ERROR_STATUSES
 from app.core.utils.time import utcnow
 from app.db.models import Account, RequestLog
-from app.modules.accounts.usage_time_rollup import conversation_id_expr
+from app.modules.accounts.usage_accounts import KIND_CODEX, describe_usage_accounts
+from app.modules.accounts.usage_time_rollup import conversation_id_expr, usage_account_expr
 from app.modules.accounts.usage_time_rollup_read import (
     conversation_labeled_day_counts_stmt,
     conversation_labeled_presence_union,
@@ -91,6 +92,26 @@ class AccountAggregateRow:
     alias: str | None
     cost_usd: float
     request_count: int
+    usage_account: str | None = None
+    name: str | None = None
+    kind: str | None = None
+
+
+@dataclass(frozen=True)
+class UsageAccountMonthlyRow:
+    """One (UTC month, usage account) group of the lifetime by-month view."""
+
+    month: str
+    usage_account: str
+    name: str
+    kind: str
+    requests: int
+    errors: int
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    cost_usd: float
 
 
 @dataclass(frozen=True)
@@ -611,45 +632,121 @@ class ReportsRepository:
             ).subquery()
             stmt = (
                 select(
-                    union.c.account_id,
+                    union.c.usage_account,
                     func.coalesce(func.sum(union.c.cost_usd), 0.0).label("cost_usd"),
                     func.coalesce(func.sum(union.c.requests), 0).label("request_count"),
                 )
-                .group_by(union.c.account_id)
+                .group_by(union.c.usage_account)
                 .order_by(func.coalesce(func.sum(union.c.cost_usd), 0.0).desc())
             )
             result = await self._session.execute(stmt)
             rows = result.all()
         else:
             conditions = _report_conditions(start_date, end_date, account_ids, model, useragent_group, api_key_ids)
-
+            usage_account = usage_account_expr().label("usage_account")
             stmt = (
                 select(
-                    RequestLog.account_id,
+                    usage_account,
                     func.coalesce(func.sum(RequestLog.cost_usd), 0.0).label("cost_usd"),
                     func.count().label("request_count"),
                 )
                 .where(and_(*conditions))
-                .group_by(RequestLog.account_id)
+                .group_by(usage_account)
                 .order_by(func.coalesce(func.sum(RequestLog.cost_usd), 0.0).desc())
             )
             result = await self._session.execute(stmt)
             rows = result.all()
 
-        account_ids_found = [row.account_id for row in rows if row.account_id]
-        alias_map: dict[str | None, str | None] = {}
-        if account_ids_found:
+        # Every usage account is its own row: a Codex account, each sidecar
+        # sign-in, a sidecar source without a known sign-in, or unattributed.
+        labels = await describe_usage_accounts(self._session, [row.usage_account for row in rows])
+        alias_map: dict[str, str | None] = {}
+        codex_ids = [row.usage_account for row in rows if labels[row.usage_account].kind == KIND_CODEX]
+        if codex_ids:
             alias_result = await self._session.execute(
-                select(Account.id, Account.alias).where(Account.id.in_(account_ids_found))
+                select(Account.id, Account.alias).where(Account.id.in_(codex_ids))
             )
             alias_map = {account_id: alias for account_id, alias in alias_result.all()}
-
         return [
             AccountAggregateRow(
-                account_id=row.account_id,
-                alias=alias_map.get(row.account_id),
+                account_id=labels[row.usage_account].account_id,
+                alias=alias_map.get(row.usage_account),
                 cost_usd=float(row.cost_usd),
                 request_count=int(row.request_count),
+                usage_account=row.usage_account,
+                name=labels[row.usage_account].name,
+                kind=labels[row.usage_account].kind,
+            )
+            for row in rows
+        ]
+
+    async def aggregate_monthly_by_usage_account(
+        self,
+        start_date: datetime,
+        end_date: datetime,
+        account_ids: list[str] | None = None,
+        model: str | None = None,
+        useragent_group: str | None = None,
+        api_key_ids: list[str] | None = None,
+    ) -> list[UsageAccountMonthlyRow]:
+        """Per-UTC-month x usage-account measures over the window (the
+        lifetime by-month view per account), history-served from the daily
+        rollups like the other breakdowns. A user-agent filter (raw-only
+        dimension) reads raw."""
+        if useragent_group:
+            conditions = _report_conditions(start_date, end_date, account_ids, model, useragent_group, api_key_ids)
+            union = select(
+                history.month_label_expr(self._session, datetime_column=RequestLog.requested_at).label("month"),
+                usage_account_expr().label("usage_account"),
+                literal(1).label("requests"),
+                case((RequestLog.status.not_in(NON_ERROR_STATUSES), 1), else_=0).label("errors"),
+                RequestLog.input_tokens.label("input_tokens"),
+                RequestLog.cached_input_tokens.label("cached_tokens"),
+                func.coalesce(RequestLog.output_tokens, RequestLog.reasoning_tokens, 0).label("output_tokens"),
+                RequestLog.reasoning_tokens.label("reasoning_tokens"),
+                RequestLog.cost_usd.label("cost_usd"),
+            ).where(and_(*conditions))
+        else:
+            union = history.history_window_union(
+                self._session,
+                start_date,
+                end_date,
+                account_ids=account_ids,
+                model=model,
+                api_key_ids=api_key_ids,
+                month=True,
+            )
+        union = union.subquery()
+        stmt = (
+            select(
+                union.c.month,
+                union.c.usage_account,
+                func.coalesce(func.sum(union.c.requests), 0).label("requests"),
+                func.coalesce(func.sum(union.c.errors), 0).label("errors"),
+                func.coalesce(func.sum(union.c.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(union.c.cached_tokens), 0).label("cached_tokens"),
+                func.coalesce(func.sum(union.c.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(union.c.reasoning_tokens), 0).label("reasoning_tokens"),
+                func.coalesce(func.sum(union.c.cost_usd), 0.0).label("cost_usd"),
+            )
+            .group_by(union.c.month, union.c.usage_account)
+            .order_by(union.c.month.asc(), func.coalesce(func.sum(union.c.cost_usd), 0.0).desc())
+        )
+        rows = (await self._session.execute(stmt)).all()
+        labels = await describe_usage_accounts(self._session, [row.usage_account for row in rows])
+        return [
+            UsageAccountMonthlyRow(
+                month=row.month,
+                usage_account=row.usage_account,
+                name=labels[row.usage_account].name,
+                kind=labels[row.usage_account].kind,
+                requests=int(row.requests or 0),
+                errors=int(row.errors or 0),
+                input_tokens=int(row.input_tokens or 0),
+                cached_input_tokens=int(row.cached_tokens or 0),
+                output_tokens=int(row.output_tokens or 0),
+                reasoning_tokens=int(row.reasoning_tokens or 0),
+                cost_usd=float(row.cost_usd or 0.0),
             )
             for row in rows
         ]

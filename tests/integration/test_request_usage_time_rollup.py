@@ -45,6 +45,7 @@ from app.modules.accounts.usage_time_rollup import (
     run_daily_fold_pass,
     run_hourly_fold_pass,
     to_dimension,
+    usage_account_identity,
 )
 from app.modules.accounts.usage_time_rollup_read import (
     conversation_labeled_day_counts_stmt,
@@ -69,6 +70,7 @@ def _hourly_row(
     service_tier: str = DIMENSION_SENTINEL,
     request_kind: str = "normal",
     is_deleted: bool = False,
+    usage_account: str | None = None,
     **measures,
 ) -> HourlyUsageRollupRow:
     return HourlyUsageRollupRow(
@@ -79,8 +81,14 @@ def _hourly_row(
         service_tier=service_tier,
         request_kind=request_kind,
         is_deleted=is_deleted,
+        usage_account=_default_usage_account(account_id) if usage_account is None else usage_account,
         **measures,
     )
+
+
+def _default_usage_account(account_id: str) -> str:
+    """The identity the fold derives for a row with no sidecar attribution."""
+    return usage_account_identity(from_dimension(account_id), None, None, None)
 
 
 async def _bootstrap_state() -> None:
@@ -2305,6 +2313,7 @@ def _daily_row(*, day_epoch: int = _DAY1, **kwargs) -> DailyUsageRollupRow:
         is_deleted=False,
     )
     values.update(kwargs)
+    values.setdefault("usage_account", _default_usage_account(values["account_id"]))
     return DailyUsageRollupRow(day_epoch=day_epoch, **values)
 
 

@@ -20,7 +20,14 @@ from app.db.models import (
 )
 from app.db.session import sqlite_writer_section
 from app.modules.accounts.usage_rollup import lock_fold_state
-from app.modules.accounts.usage_time_rollup import CONVERSATION_WHITESPACE, epoch_seconds, to_dimension
+from app.modules.accounts.usage_time_rollup import (
+    CONVERSATION_WHITESPACE,
+    USAGE_ACCOUNT_PENDING,
+    USAGE_ACCOUNT_UNATTRIBUTED,
+    epoch_seconds,
+    to_dimension,
+    usage_account_identity,
+)
 
 _EXCLUDED_KINDS = ("warmup", "limit_warmup")
 
@@ -77,6 +84,19 @@ async def backfill_missing_costs(session: AsyncSession, *, after_id: int = 0, li
             raise
 
 
+async def _folded_usage_account(session: AsyncSession, group: tuple, log: RequestLog) -> str | None:
+    """The usage account of the hourly row that folded ``log``: its own
+    identity, else a row the usage-account backfill has not reached, else the
+    row the backfill left whole under ``unattributed``. Exactly one row gets
+    the cost, so it is never counted twice."""
+    identity = usage_account_identity(log.account_id, log.source, log.sidecar_provider, log.sidecar_auth_index)
+    present = set((await session.scalars(select(RequestUsageHourlyRollup.usage_account).where(*group))).all())
+    for candidate in (identity, USAGE_ACCOUNT_PENDING, USAGE_ACCOUNT_UNATTRIBUTED):
+        if candidate in present:
+            return candidate
+    return None
+
+
 async def _mirror_cost(session: AsyncSession, state: AccountUsageRollupState, log: RequestLog, cost: float) -> None:
     normal = log.request_kind not in _EXCLUDED_KINDS
     if log.requested_at <= state.folded_through and normal:
@@ -109,21 +129,25 @@ async def _mirror_cost(session: AsyncSession, state: AccountUsageRollupState, lo
                 )
     epoch = epoch_seconds(log.requested_at)
     if log.requested_at < state.hourly_folded_through:
-        await session.execute(
-            update(RequestUsageHourlyRollup)
-            .where(
-                RequestUsageHourlyRollup.bucket_epoch == epoch // 3600 * 3600,
-                RequestUsageHourlyRollup.account_id == to_dimension(log.account_id),
-                RequestUsageHourlyRollup.api_key_id == to_dimension(log.api_key_id),
-                RequestUsageHourlyRollup.model == log.model,
-                RequestUsageHourlyRollup.service_tier == to_dimension(log.service_tier),
-                RequestUsageHourlyRollup.request_kind == log.request_kind,
-                RequestUsageHourlyRollup.is_deleted == (log.deleted_at is not None),
-            )
-            .values(
-                cost_usd=RequestUsageHourlyRollup.cost_usd + cost, cost_count=RequestUsageHourlyRollup.cost_count + 1
-            )
+        group = (
+            RequestUsageHourlyRollup.bucket_epoch == epoch // 3600 * 3600,
+            RequestUsageHourlyRollup.account_id == to_dimension(log.account_id),
+            RequestUsageHourlyRollup.api_key_id == to_dimension(log.api_key_id),
+            RequestUsageHourlyRollup.model == log.model,
+            RequestUsageHourlyRollup.service_tier == to_dimension(log.service_tier),
+            RequestUsageHourlyRollup.request_kind == log.request_kind,
+            RequestUsageHourlyRollup.is_deleted == (log.deleted_at is not None),
         )
+        usage_account = await _folded_usage_account(session, group, log)
+        if usage_account is not None:
+            await session.execute(
+                update(RequestUsageHourlyRollup)
+                .where(*group, RequestUsageHourlyRollup.usage_account == usage_account)
+                .values(
+                    cost_usd=RequestUsageHourlyRollup.cost_usd + cost,
+                    cost_count=RequestUsageHourlyRollup.cost_count + 1,
+                )
+            )
         await session.execute(
             update(RequestDemandQuarterRollup)
             .where(

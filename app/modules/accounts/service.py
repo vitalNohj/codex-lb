@@ -70,6 +70,7 @@ from app.modules.accounts.schemas import (
     OpenCodeOAuthAuth,
 )
 from app.modules.accounts.sidecar_summary import build_claude_sidecar_summary
+from app.modules.accounts.usage_accounts import attach_sidecar_auth_usage
 from app.modules.claude_sidecar.quota import snapshot_from_json
 from app.modules.claude_sidecar.usage_estimates import SECONDARY_WINDOW, build_claude_usage_estimates
 from app.modules.claude_sidecar.usage_repository import ClaudeSidecarUsageRepository
@@ -275,6 +276,7 @@ class AccountsService:
             if ollama_synthetic is not None:
                 summaries.append(ollama_synthetic)
             summaries.extend(await self._cliproxy_provider_account_summaries())
+            attach_sidecar_auth_usage(summaries, await self._repo.request_usage_summaries_by_usage_account())
         return summaries
 
     async def _ollama_sidecar_account_summary(self) -> AccountSummary | None:

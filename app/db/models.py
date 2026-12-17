@@ -424,6 +424,16 @@ class AccountUsageRollupState(Base):
         nullable=False,
         server_default=text("'1970-01-01 00:00:00'"),
     )
+    # Progress of the usage-account backfill (always a whole UTC hour, at or
+    # below the hourly watermark). Every hourly and daily usage-rollup row
+    # strictly below it carries a resolved ``usage_account``; rows at or
+    # above it that were folded before the dimension existed may still hold
+    # the pending '' value.
+    usage_account_backfilled_through: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        server_default=text("'1970-01-01 00:00:00'"),
+    )
 
 
 class RequestReportHourlyRollup(Base):
@@ -481,6 +491,11 @@ class RequestUsageHourlyRollup(Base):
     service_tier: Mapped[str] = mapped_column(String, primary_key=True)
     request_kind: Mapped[str] = mapped_column(String, primary_key=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=False, server_default=false())
+    # Usage-account identity (``usage_time_rollup.usage_account_identity``):
+    # the Codex account id, or the sidecar sign-in / source that served a
+    # request without one. '' marks rows folded before the dimension existed;
+    # the usage-account backfill attributes them.
+    usage_account: Mapped[str] = mapped_column(String, primary_key=True, default="", server_default=text("''"))
     request_count: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
     # sum(status NOT IN ('success', 'cancelled')) — status is folded as a
     # measure, not a dimension. Rows folded before cancelled_count existed
@@ -537,6 +552,8 @@ class RequestUsageDailyRollup(Base):
     service_tier: Mapped[str] = mapped_column(String, primary_key=True)
     request_kind: Mapped[str] = mapped_column(String, primary_key=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=False, server_default=false())
+    # Same usage-account dimension as the hourly table.
+    usage_account: Mapped[str] = mapped_column(String, primary_key=True, default="", server_default=text("''"))
     request_count: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
     error_count: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
     cancelled_count: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)

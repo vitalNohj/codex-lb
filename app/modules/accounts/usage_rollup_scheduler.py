@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 
 from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
+from app.modules.accounts.usage_account_backfill import run_usage_account_backfill_pass
 from app.modules.accounts.usage_rollup import run_fold_pass
 from app.modules.accounts.usage_time_rollup import (
     run_conversation_fold_pass,
@@ -75,6 +76,13 @@ class AccountUsageRollupScheduler:
                 await run_daily_fold_pass()
             except Exception:
                 logger.exception("Daily usage rollup fold pass failed")
+            # After the hourly and daily folds: attributes rollup rows folded
+            # before the usage-account dimension existed, on its own
+            # watermark (a no-op once caught up).
+            try:
+                await run_usage_account_backfill_pass()
+            except Exception:
+                logger.exception("Usage-account rollup backfill pass failed")
             try:
                 await run_conversation_fold_pass()
             except Exception:

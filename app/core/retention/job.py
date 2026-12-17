@@ -137,14 +137,21 @@ async def _prune_hourly_rollups(*, now: datetime) -> int:
                 # discipline as the request-log prune.
                 state = (
                     await session.execute(
-                        select(AccountUsageRollupState.daily_folded_through)
+                        select(
+                            AccountUsageRollupState.daily_folded_through,
+                            AccountUsageRollupState.usage_account_backfilled_through,
+                        )
                         .where(AccountUsageRollupState.id == 1)
                         .with_for_update()
                     )
-                ).scalar_one_or_none()
+                ).first()
                 if state is None:
                     return total
-                daily_watermark_epoch = epoch_seconds(state)
+                # The usage-account backfill splits daily rows by their
+                # hourly source rows, so hours it has not passed stay.
+                daily_watermark_epoch = epoch_seconds(
+                    min(state.daily_folded_through, state.usage_account_backfilled_through)
+                )
                 batch_ids = (
                     select(RequestUsageHourlyRollup.bucket_epoch)
                     .where(
@@ -223,6 +230,7 @@ async def _prune_request_logs(cutoff: datetime, *, now: datetime) -> int:
                             AccountUsageRollupState.conversation_folded_through,
                             AccountUsageRollupState.reports_folded_through,
                             AccountUsageRollupState.upgrade_repair_from,
+                            AccountUsageRollupState.usage_account_backfilled_through,
                         )
                         .where(AccountUsageRollupState.id == 1)
                         .with_for_update()
@@ -252,7 +260,11 @@ async def _prune_request_logs(cutoff: datetime, *, now: datetime) -> int:
                             watermark.isoformat(),
                         )
                     return total
-                effective_cutoff = min(cutoff, watermark - FOLD_LAG)
+                # The usage-account backfill re-derives identities of rows
+                # folded before that dimension existed from raw, so raw is
+                # kept until the backfill has passed it (it trails the hourly
+                # watermark by at most a day once caught up).
+                effective_cutoff = min(cutoff, watermark - FOLD_LAG, state.usage_account_backfilled_through)
                 # Oldest-first batches keep min(requested_at) a contiguous
                 # retention frontier: an interrupted pass never leaves
                 # deleted holes above the oldest surviving row, which the

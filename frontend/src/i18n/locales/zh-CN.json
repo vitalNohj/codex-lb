@@ -2283,5 +2283,19 @@
   "organisation.automaticAccounts.secret.warning": "请立即复制。它只显示这一次，之后无法再查看；如果丢失，请更换凭据。",
   "organisation.automaticAccounts.secret.copy": "复制凭据",
   "organisation.errors.scim_token_not_found": "该凭据已不存在。",
-  "accounts.importDialog.selectedFiles": "已选择的文件"
+  "accounts.importDialog.selectedFiles": "已选择的文件",
+  "reports.accountMonthly.title": "按账户按月用量",
+  "reports.accountMonthly.description": "所有 Codex 账户和 sidecar 登录。展开账户可查看各月明细。",
+  "reports.accountMonthly.toggleAria": "显示 {{account}} 的各月明细",
+  "reports.accountMonthly.columns.account": "账户",
+  "reports.accountMonthly.kinds.codex": "Codex 账户",
+  "reports.accountMonthly.kinds.sidecar": "Sidecar 登录",
+  "reports.accountMonthly.kinds.source": "Sidecar（登录未知）",
+  "reports.accountMonthly.kinds.unattributed": "未归属",
+  "reports.accountMonthly.csvColumns.month": "月份",
+  "reports.accountMonthly.csvColumns.account": "账户",
+  "reports.accountMonthly.csvColumns.usageAccount": "用量账户 ID",
+  "reports.accountMonthly.csvColumns.kind": "类型",
+  "dashboard.sidecarAuth.lifetimeUsage": "累计",
+  "dashboard.sidecarAuth.lifetimeUsageValue": "{{requests}} 次请求 | {{tokens}} tokens | {{cost}}"
 }

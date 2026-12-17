@@ -23,6 +23,7 @@ import type { TokensPerSecondChartProps } from "./tokens-per-second-chart";
 import type { QueueWaitChartProps } from "./queue-wait-chart";
 import type { ModelDistributionDonutProps } from "./model-distribution-donut";
 import type { UseragentDistributionDonutProps } from "./useragent-distribution-donut";
+import { AccountMonthlyTable } from "./account-monthly-table";
 import { DailyDetailTable } from "./daily-detail-table";
 import { ReportsSkeleton } from "./reports-skeleton";
 import { ThreadIdentityCard } from "./thread-identity-card";
@@ -472,6 +473,9 @@ export function ReportsPage({ initialFilters }: ReportsPageProps = {}) {
               />
             </div>
           </div>
+          {reportsQuery.data.monthlyByAccount ? (
+            <AccountMonthlyTable data={reportsQuery.data.monthlyByAccount} />
+          ) : null}
         </>
       ) : hasAnyError ? (
         <div className="space-y-3 rounded-xl border bg-card p-4">

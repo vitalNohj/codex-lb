@@ -32,10 +32,42 @@ class ModelCostEntry(DashboardModel):
 
 
 class AccountCostEntry(DashboardModel):
+    # Codex account id; None for a sidecar sign-in, a sidecar source, or
+    # unattributed traffic (see `usage_account`).
     account_id: str | None
     alias: str | None = None
     cost_usd: float = 0.0
     requests: int = 0
+    # Usage-account identity (`usage_time_rollup.usage_account_identity`):
+    # the Codex account id, `sidecar:<provider>:<auth_index>`,
+    # `source:<source>`, or `unattributed`.
+    usage_account: str | None = None
+    # Readable name (alias/email, sidecar sign-in email, source name).
+    name: str | None = None
+    # codex | sidecar | source | unattributed
+    kind: str | None = None
+
+
+class UsageAccountMonthlyEntry(DashboardModel):
+    """One UTC month of one usage account (lifetime by-month view per
+    account), from the permanent daily rollups (+ hourly/raw live tail)."""
+
+    month: str
+    usage_account: str
+    name: str
+    kind: str
+    requests: int = 0
+    errors: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_usd: float = 0.0
+
+
+class UsageAccountMonthlyResponse(DashboardModel):
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    months: list[UsageAccountMonthlyEntry] = Field(default_factory=list)
 
 
 class UserAgentCostEntry(DashboardModel):
@@ -115,6 +147,9 @@ class ReportsResponse(DashboardModel):
     by_account: list[AccountCostEntry] = Field(default_factory=list)
     by_useragent: list[UserAgentCostEntry] = Field(default_factory=list)
     monthly: list[MonthlyUsageEntry] = Field(default_factory=list)
+    # Per UTC month per usage account (Codex accounts and every sidecar
+    # sign-in): cost, tokens, requests, errors.
+    monthly_by_account: list[UsageAccountMonthlyEntry] = Field(default_factory=list)
     # Inclusive UTC date from which the request-log window is guaranteed
     # (None when retention is disabled): raw-only measures — per-request
     # speed medians, the user-agent distribution, the reasoning-usage-known

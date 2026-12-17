@@ -16,7 +16,16 @@ The system SHALL preserve request counts, error and cancellation counts, token t
 - **THEN** it SHALL wait for report fold coverage and report totals SHALL remain available
 - **AND** account soft delete, hard delete and consolidation SHALL mirror report aggregates under the shared fold lock
 
-### Requirement: Lightweight filter options
+### Requirement: Usage accounts include sidecar sign-ins
+Every request SHALL have one usage-account identity: the Codex account id when the request has one; else `sidecar:<provider>:<auth_index>` when the CLIProxyAPI sign-in is known; else `source:<source>`; else `unattributed`. The permanent hourly and daily usage rollups SHALL keep this identity as a dimension. Reports and dashboard views that list accounts SHALL show each sidecar sign-in as its own account with a readable name, and `GET /api/reports/monthly-by-account` SHALL return lifetime cost, input, cached input, output and reasoning tokens, requests and errors per UTC month per usage account. Rows folded before the dimension existed SHALL be attributed by a paced runtime backfill that never blocks startup, never drops a row and never counts one twice; rows it cannot attribute exactly SHALL stay under `source:` or `unattributed`.
+
+#### Scenario: Sidecar lifetime totals
+- **GIVEN** history served by two Claude sign-ins, one xAI sign-in and OpenRouter
+- **WHEN** the lifetime or by-month report is requested
+- **THEN** each sign-in and the OpenRouter source SHALL have its own row
+- **AND** the sum over all usage accounts SHALL equal the totals before the change exactly
+
+
 `GET /api/reports/options` SHALL apply the report date, timezone, account and API-key scope and return distinct models and nonblank User-Agent groups without running speed or full-report aggregates. It SHALL use dashboard authentication and the same date-range validation as reports.
 
 #### Scenario: Filter catalog loads

@@ -79,6 +79,7 @@ async def test_get_reports_averages_use_inclusive_local_calendar_days(
         aggregate_summary=AsyncMock(side_effect=[summary, summary]),
         aggregate_daily_rows=AsyncMock(return_value=[]),
         aggregate_monthly=AsyncMock(return_value=[]),
+        aggregate_monthly_by_usage_account=AsyncMock(return_value=[]),
         aggregate_by_model=AsyncMock(return_value=[]),
         aggregate_by_account=AsyncMock(return_value=[]),
         aggregate_by_useragent=AsyncMock(return_value=[]),
@@ -104,6 +105,7 @@ async def test_get_reports_rejects_oversized_range_after_applying_default_end_da
         aggregate_summary=AsyncMock(),
         aggregate_daily_rows=AsyncMock(),
         aggregate_monthly=AsyncMock(return_value=[]),
+        aggregate_monthly_by_usage_account=AsyncMock(return_value=[]),
         aggregate_by_model=AsyncMock(),
         aggregate_by_account=AsyncMock(),
         earliest_report_activity_at=AsyncMock(),
@@ -130,6 +132,7 @@ async def test_get_reports_rejects_inverted_defaulted_range_before_repository_wo
         aggregate_summary=AsyncMock(),
         aggregate_daily_rows=AsyncMock(),
         aggregate_monthly=AsyncMock(return_value=[]),
+        aggregate_monthly_by_usage_account=AsyncMock(return_value=[]),
         aggregate_by_model=AsyncMock(),
         aggregate_by_account=AsyncMock(),
         aggregate_by_useragent=AsyncMock(),
@@ -207,9 +210,20 @@ async def test_get_reports_serializes_conversation_and_breakdown_request_counts(
             ]
         ),
         aggregate_monthly=AsyncMock(return_value=[]),
+        aggregate_monthly_by_usage_account=AsyncMock(return_value=[]),
         aggregate_by_model=AsyncMock(return_value=[SimpleNamespace(model="gpt-5.1", cost_usd=1.2, request_count=2)]),
         aggregate_by_account=AsyncMock(
-            return_value=[SimpleNamespace(account_id="acc_reports", alias="Reports", cost_usd=1.2, request_count=2)]
+            return_value=[
+                SimpleNamespace(
+                    account_id="acc_reports",
+                    alias="Reports",
+                    cost_usd=1.2,
+                    request_count=2,
+                    usage_account="acc_reports",
+                    name="Reports",
+                    kind="codex",
+                )
+            ]
         ),
         aggregate_by_useragent=AsyncMock(
             return_value=[SimpleNamespace(useragent_group="opencode", cost_usd=1.2, request_count=2)]
@@ -318,6 +332,7 @@ async def test_hourly_coverage_since_discloses_non_utc_hourly_pruning(
         aggregate_summary=AsyncMock(side_effect=[summary, summary]),
         aggregate_daily_rows=AsyncMock(return_value=[]),
         aggregate_monthly=AsyncMock(return_value=[]),
+        aggregate_monthly_by_usage_account=AsyncMock(return_value=[]),
         aggregate_by_model=AsyncMock(return_value=[]),
         aggregate_by_account=AsyncMock(return_value=[]),
         aggregate_by_useragent=AsyncMock(return_value=[]),
