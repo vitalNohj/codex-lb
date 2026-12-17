@@ -317,7 +317,7 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, events: _Even
     # The pending daily row holds only the hourly contributions that no
     # resolved daily row of the same group already counts (an upgrade that
     # lands mid-day leaves both).
-    hourly_split = await _hourly_identity_split(session, lo, hi)
+    hourly_split = await _hourly_identity_split(session, lo, hi, {_group_key(row) for row in rows})
     hourly_split = _without_resolved(
         hourly_split, await _resolved_parts(session, table, table.day_epoch, lo, hi, hourly_split.keys())
     )
@@ -341,18 +341,26 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, events: _Even
     await RequestUsageTimeRollupRepository(session).add_daily(out)
 
 
-async def _hourly_identity_split(session: AsyncSession, lo: int, hi: int) -> dict[tuple, dict[str, list]]:
+async def _hourly_identity_split(
+    session: AsyncSession, lo: int, hi: int, wanted: Collection[tuple]
+) -> dict[tuple, dict[str, list]]:
     """Hourly rows of the days ``[lo, hi)`` summed per (day, dimensions,
-    identity) - the attributed source of each daily row."""
+    identity) - the attributed source of each daily row - for the ``wanted``
+    daily groups only. Rows are streamed, so memory holds no more than those
+    groups."""
     hourly = RequestUsageHourlyRollup
-    stmt = select(*(getattr(hourly, c) for c in _HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS)).where(
-        hourly.bucket_epoch >= lo, hourly.bucket_epoch < hi
+    stmt = (
+        select(*(getattr(hourly, c) for c in _HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS))
+        .where(hourly.bucket_epoch >= lo, hourly.bucket_epoch < hi)
+        .execution_options(yield_per=10_000)
     )
     split: dict[tuple, dict[str, list]] = defaultdict(dict)
-    for row in (await session.execute(stmt)).all():
+    async for row in await session.stream(stmt):
         values = list(row)
         day = values[0] // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS
         key = (day, *values[1:_USAGE_ACCOUNT_INDEX])
+        if key not in wanted:
+            continue
         identity = values[_USAGE_ACCOUNT_INDEX]
         measures = values[_KEY_WIDTH:]
         existing = split[key].get(identity)
