@@ -20,12 +20,14 @@ Per pending row, in order:
    largest part), which proves the raw rows are the rows the fold counted.
 3. A NULL-account, non-deleted row of an hour wholly before the raw window
    is attributed through ``claude_sidecar_usage_events`` (CLIProxyAPI's own
-   per-request log): when every request of one model on one UTC day - or,
-   failing that, one UTC hour - was served by a single sign-in, and the
-   event count equals the rollup request count exactly, the rows go to that
-   sign-in. The exact-count rule refuses any group that mixes other traffic
-   (OpenRouter, other sign-ins); buckets that reach into the raw window are
-   never used, because part of their traffic is resolved from raw.
+   per-request log) when, for one model on one UTC day - or, failing that,
+   one UTC hour - a single sign-in served every event, and the event count
+   equals both the candidate rows' request count and all non-deleted
+   NULL-account traffic of that bucket and model in the rollups, pending or
+   resolved. So an event is never matched while another row could be the
+   request it records (OpenRouter, other sign-ins, rows resolved another
+   way). Buckets that reach into the raw window are never used, because
+   part of their traffic is resolved from raw.
 4. Anything else stays whole under ``unattributed``.
 
 Daily rows are then split the way their (already attributed) hourly source
@@ -92,6 +94,11 @@ logger = logging.getLogger(__name__)
 # a bounded, indexed requested_at range and writes a few thousand rollup rows.
 BACKFILL_SLICE_DAYS = 7
 
+# Pending rows per slice transaction (hourly plus daily); a slice always
+# takes at least one whole day. The reference deployment holds about 4,000
+# pending rows per week, so the cap only binds on far busier stores.
+BACKFILL_MAX_PENDING_ROWS = 20_000
+
 # Cost is a float sum; raw and rollup sums of the same rows can differ in the
 # last bits. Integer measures must match exactly.
 _COST_TOLERANCE = 1e-6
@@ -138,7 +145,7 @@ async def _backfill_next_slice(session: AsyncSession) -> tuple[_FoldStatus, bool
             await _advance_watermark(session, target)
             await session.commit()
             return _FoldStatus.DONE, True
-        end = min(start + timedelta(days=BACKFILL_SLICE_DAYS), target)
+        end = await _slice_end(session, start, target)
         await backfill_usage_accounts(session, start, end)
         await _advance_watermark(session, end)
         await session.commit()
@@ -172,6 +179,38 @@ async def _next_pending_day(session: AsyncSession, watermark: datetime, target: 
     return max(watermark, floor_to_day(epoch_to_datetime(min(candidates))))
 
 
+async def _slice_end(session: AsyncSession, start: datetime, target: datetime) -> datetime:
+    """End of the slice that starts at ``start``: whole days, at most
+    ``BACKFILL_SLICE_DAYS`` of them and at most ``BACKFILL_MAX_PENDING_ROWS``
+    pending rows (always at least one day), capped at ``target``. The cap
+    bounds what one slice transaction holds in memory: every map the slice
+    builds is keyed by its pending rows' groups."""
+    lo = epoch_seconds(start)
+    hi = epoch_seconds(min(start + timedelta(days=BACKFILL_SLICE_DAYS), target))
+    per_day: Counter[int] = Counter()
+    for table, column in (
+        (RequestUsageHourlyRollup, RequestUsageHourlyRollup.bucket_epoch),
+        (RequestUsageDailyRollup, RequestUsageDailyRollup.day_epoch),
+    ):
+        # At most one row per hour of the slice: cheap to fold into days here.
+        stmt = (
+            select(column, func.count())
+            .where(table.usage_account == USAGE_ACCOUNT_PENDING, column >= lo, column < hi)
+            .group_by(column)
+        )
+        for bucket, count in (await session.execute(stmt)).all():
+            per_day[int(bucket) // DAILY_BUCKET_SECONDS] += int(count)
+    total = 0
+    end = lo // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS
+    while end < hi:
+        count = per_day.get(end // DAILY_BUCKET_SECONDS, 0)
+        if total and total + count > BACKFILL_MAX_PENDING_ROWS:
+            break
+        total += count
+        end += DAILY_BUCKET_SECONDS
+    return min(epoch_to_datetime(end), target)
+
+
 async def _advance_watermark(session: AsyncSession, value: datetime) -> None:
     await session.execute(
         update(AccountUsageRollupState)
@@ -186,6 +225,7 @@ async def backfill_usage_accounts(session: AsyncSession, start: datetime, end: d
     lo, hi = epoch_seconds(start), epoch_seconds(end)
     raw_from = await _raw_hours_from(session)
     events = await _EventIndex.load(session, start, end, before=raw_from)
+    # Hourly rows first: the daily split reads the attributed hourly rows.
     await _backfill_hourly(session, lo, hi, events, raw_from)
     await _backfill_daily(session, lo, hi, events)
 
@@ -219,7 +259,8 @@ async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, events: _Eve
     unsplit = [
         row for row in null_rows if not _measures_match(_measures(row), _sum_parts(raw_split.get(_group_key(row))))
     ]
-    attributed = events.attribute(unsplit, bucket_seconds=HOURLY_BUCKET_SECONDS)
+    totals = await _sidecar_traffic(session, table, table.bucket_epoch, lo, hi)
+    attributed = events.attribute(unsplit, totals, bucket_seconds=HOURLY_BUCKET_SECONDS)
 
     out: list[HourlyUsageRollupRow] = []
     for row in rows:
@@ -324,8 +365,9 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, events: _Even
     unmatched = [
         row for row in rows if not _measures_match(_measures(row), _sum_parts(hourly_split.get(_group_key(row))))
     ]
+    totals = await _sidecar_traffic(session, table, table.day_epoch, lo, hi)
     attributed = events.attribute(
-        [row for row in unmatched if row.account_id == DIMENSION_SENTINEL], bucket_seconds=DAILY_BUCKET_SECONDS
+        [row for row in unmatched if row.account_id == DIMENSION_SENTINEL], totals, bucket_seconds=DAILY_BUCKET_SECONDS
     )
     out: list[DailyUsageRollupRow] = []
     for row in rows:
@@ -540,9 +582,16 @@ class _EventIndex:
             daily[(epoch // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS, normalized)][identity] += 1
         return cls(hourly, daily, before)
 
-    def attribute(self, rows: Sequence, *, bucket_seconds: int) -> dict[tuple, str]:
+    def attribute(self, rows: Sequence, totals: dict[int, Counter], *, bucket_seconds: int) -> dict[tuple, str]:
         """Sign-in of each non-deleted NULL-account row where the exact-count
-        rule holds at day grain, else at hour grain (hourly rows only)."""
+        rule holds at day grain, else at hour grain (hourly rows only).
+
+        The rule: one sign-in served every event of the (bucket, normalized
+        model), and that event count equals both the given rows' request
+        count and ``totals`` - all non-deleted NULL-account traffic of the
+        bucket and model, pending or resolved. So an event is never matched
+        to a row while another row of the bucket (already resolved, or left
+        out) could be the request it records."""
         candidates = [row for row in rows if not row.is_deleted]
         out: dict[tuple, str] = {}
         grains = (
@@ -566,9 +615,38 @@ class _EventIndex:
                 identity, count = next(iter(served.items()))
                 if count != sum(row.request_count for row in members):
                     continue
+                if count != totals[grain].get(group_key, 0):
+                    continue
                 for row in members:
                     out[_group_key(row)] = identity
         return out
+
+
+async def _sidecar_traffic(session: AsyncSession, table, bucket_column, lo: int, hi: int) -> dict[int, Counter]:
+    """Requests of every non-deleted NULL-account row of ``[lo, hi)``,
+    pending or resolved, per (bucket, normalized model), at day grain and
+    (hourly table) hour grain. Soft-deleted NULL-account rows are traffic of
+    deleted Codex accounts, which CLIProxyAPI never served."""
+    stmt = (
+        select(bucket_column, table.model, func.sum(table.request_count))
+        .where(
+            table.account_id == DIMENSION_SENTINEL,
+            table.is_deleted.is_(False),
+            bucket_column >= lo,
+            bucket_column < hi,
+        )
+        .group_by(bucket_column, table.model)
+    )
+    totals: dict[int, Counter] = {DAILY_BUCKET_SECONDS: Counter(), HOURLY_BUCKET_SECONDS: Counter()}
+    hourly = table is RequestUsageHourlyRollup
+    for bucket, model, requests in (await session.execute(stmt)).all():
+        normalized = normalize_sidecar_model(model)
+        totals[DAILY_BUCKET_SECONDS][(int(bucket) // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS, normalized)] += int(
+            requests or 0
+        )
+        if hourly:
+            totals[HOURLY_BUCKET_SECONDS][(int(bucket), normalized)] += int(requests or 0)
+    return totals
 
 
 def _bucket(row) -> int:

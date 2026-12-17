@@ -8,7 +8,7 @@ and the reports list every usage account as its own row.
 
 from __future__ import annotations
 
-from dataclasses import astuple
+from dataclasses import astuple, replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -563,6 +563,62 @@ async def test_backfill_events_never_reuse_traffic_resolved_from_raw(db_setup):
 
     totals = await _by_usage_account(RequestUsageHourlyRollup)
     assert totals == {_CLAUDE_A: (1, 1.0), USAGE_ACCOUNT_UNATTRIBUTED: (1, 5.0)}
+
+
+async def test_backfill_events_never_match_while_resolved_traffic_shares_the_bucket(db_setup):
+    """A historical day whose one event is already explained by a resolved
+    row of the same model: the event must not also attribute an unrelated
+    pending row (here one of another API key) to that sign-in."""
+    day = floor_to_day(utcnow() - timedelta(days=300))
+    d = epoch_seconds(day)
+    resolved = replace(_daily(d, "cc/claude-opus-5", requests=1, cost=2.0), usage_account=_CLAUDE_A)
+    pending = replace(_daily(d, "openrouter/claude-opus-5", requests=1, cost=7.0), api_key_id="key-router")
+    async with SessionLocal() as session:
+        await RequestUsageTimeRollupRepository(session).add_daily([resolved, pending])
+        session.add_all(_events(day + timedelta(hours=1), "aaaa1111bbbb2222", "claude-opus-5", 1))
+        await session.commit()
+    await _set_state(hourly=floor_to_hour(utcnow() - timedelta(hours=3)), daily=floor_to_day(utcnow()))
+
+    await _run_backfill()
+
+    assert await _by_usage_account(RequestUsageDailyRollup) == {
+        _CLAUDE_A: (1, 2.0),
+        USAGE_ACCOUNT_UNATTRIBUTED: (1, 7.0),
+    }
+
+
+async def test_backfill_slices_are_capped_by_pending_rows(db_setup, monkeypatch):
+    """A slice holds at most BACKFILL_MAX_PENDING_ROWS pending rows (always
+    at least one whole day), so its memory is bounded; the backfill still
+    converges with the same result."""
+    import app.modules.accounts.usage_account_backfill as backfill_module
+
+    start = floor_to_day(utcnow() - timedelta(days=5))
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                _log(f"s{day}", start + timedelta(days=day, hours=1), **(_claude_a() if day % 2 else _claude_b()))
+                for day in range(4)
+            ]
+        )
+        await session.commit()
+    await run_hourly_fold_pass()
+    await run_daily_fold_pass()
+    await _make_pending()
+    monkeypatch.setattr(backfill_module, "BACKFILL_MAX_PENDING_ROWS", 1)
+
+    async with SessionLocal() as session:
+        # 2 pending rows (hourly + daily) per day: one day per slice.
+        end = await backfill_module._slice_end(session, start, start + timedelta(days=7))
+    assert end == start + timedelta(days=1)
+    # One slice per pending day.
+    assert await backfill_module.run_usage_account_backfill_pass() >= 4
+    await _run_backfill()
+
+    assert await _pending_count() == 0
+    expected = {_CLAUDE_A: (2, pytest.approx(0.02)), _CLAUDE_B: (2, pytest.approx(0.02))}
+    assert await _by_usage_account(RequestUsageHourlyRollup) == expected
+    assert await _by_usage_account(RequestUsageDailyRollup) == expected
 
 
 async def test_backfill_splits_pending_daily_row_beside_resolved_rows(db_setup):
