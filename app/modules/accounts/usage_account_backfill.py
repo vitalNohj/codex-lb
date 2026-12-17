@@ -44,7 +44,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import astuple, replace
 from datetime import datetime, timedelta
 
@@ -211,7 +211,9 @@ async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, events: _Eve
     if raw_split:
         # Raw rows a resolved row of the same group already counts are not
         # part of the pending row.
-        raw_split = _without_resolved(raw_split, await _resolved_parts(session, table, table.bucket_epoch, lo, hi))
+        raw_split = _without_resolved(
+            raw_split, await _resolved_parts(session, table, table.bucket_epoch, lo, hi, raw_split.keys())
+        )
     # Rows the raw split cannot reproduce exactly fall back to the usage
     # events, which attribute only hours wholly before the raw window.
     unsplit = [
@@ -315,9 +317,9 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, events: _Even
     # The pending daily row holds only the hourly contributions that no
     # resolved daily row of the same group already counts (an upgrade that
     # lands mid-day leaves both).
+    hourly_split = await _hourly_identity_split(session, lo, hi)
     hourly_split = _without_resolved(
-        await _hourly_identity_split(session, lo, hi),
-        await _resolved_parts(session, table, table.day_epoch, lo, hi),
+        hourly_split, await _resolved_parts(session, table, table.day_epoch, lo, hi, hourly_split.keys())
     )
     unmatched = [
         row for row in rows if not _measures_match(_measures(row), _sum_parts(hourly_split.get(_group_key(row))))
@@ -366,20 +368,25 @@ async def _hourly_identity_split(session: AsyncSession, lo: int, hi: int) -> dic
 
 
 async def _resolved_parts(
-    session: AsyncSession, table, bucket_column, lo: int, hi: int
+    session: AsyncSession, table, bucket_column, lo: int, hi: int, wanted: Collection[tuple]
 ) -> dict[tuple, dict[str, list]]:
-    """Measures of the already-resolved rows of ``[lo, hi)`` per group and
-    identity (unique by the primary key)."""
+    """Measures of the already-resolved rows of ``[lo, hi)`` per identity,
+    for the ``wanted`` groups only (unique by the primary key). Rows are
+    streamed, so memory holds no more than the groups already in hand."""
     columns = (_HOURLY_KEY_COLUMNS if table is RequestUsageHourlyRollup else _DAILY_KEY_COLUMNS) + (
         _HOURLY_MEASURE_COLUMNS
     )
-    stmt = select(*(getattr(table, c) for c in columns)).where(
-        table.usage_account != USAGE_ACCOUNT_PENDING, bucket_column >= lo, bucket_column < hi
+    stmt = (
+        select(*(getattr(table, c) for c in columns))
+        .where(table.usage_account != USAGE_ACCOUNT_PENDING, bucket_column >= lo, bucket_column < hi)
+        .execution_options(yield_per=10_000)
     )
     resolved: dict[tuple, dict[str, list]] = defaultdict(dict)
-    for row in (await session.execute(stmt)).all():
+    async for row in await session.stream(stmt):
         values = list(row)
-        resolved[tuple(values[:_USAGE_ACCOUNT_INDEX])][values[_USAGE_ACCOUNT_INDEX]] = values[_KEY_WIDTH:]
+        key = tuple(values[:_USAGE_ACCOUNT_INDEX])
+        if key in wanted:
+            resolved[key][values[_USAGE_ACCOUNT_INDEX]] = values[_KEY_WIDTH:]
     return resolved
 
 
