@@ -31,11 +31,34 @@ const UseragentCostEntrySchema = z.object({
   percentage: z.number(),
 });
 
+// Usage-account kinds: a Codex account, a sidecar sign-in
+// (`sidecar:<provider>:<authIndex>`), a sidecar source without a known
+// sign-in (`source:<source>`), or `unattributed`.
+const UsageAccountKindSchema = z.enum(["codex", "sidecar", "source", "unattributed"]).catch("unattributed");
+
 const AccountCostEntrySchema = z.object({
   accountId: z.string().nullable(),
   alias: z.string().nullable(),
   costUsd: z.number(),
   requests: z.number(),
+  // Optional for rolling-deploy tolerance against an older backend.
+  usageAccount: z.string().nullable().optional(),
+  name: z.string().nullable().optional(),
+  kind: UsageAccountKindSchema.nullable().optional(),
+});
+
+const UsageAccountMonthlyEntrySchema = z.object({
+  month: z.string(),
+  usageAccount: z.string(),
+  name: z.string(),
+  kind: UsageAccountKindSchema,
+  requests: z.number(),
+  errors: z.number(),
+  inputTokens: z.number(),
+  cachedInputTokens: z.number(),
+  outputTokens: z.number(),
+  reasoningTokens: z.number(),
+  costUsd: z.number(),
 });
 
 const MonthlyModelEntrySchema = z.object({
@@ -102,6 +125,9 @@ export const ReportsResponseSchema = z.object({
   // Lifetime additions (optional for rolling-deploy tolerance against a
   // backend that predates them):
   monthly: z.array(MonthlyUsageEntrySchema).optional(),
+  // Per UTC month per usage account (every Codex account and sidecar
+  // sign-in): cost, tokens, requests, errors.
+  monthlyByAccount: z.array(UsageAccountMonthlyEntrySchema).optional(),
   // Inclusive UTC date from which raw-only measures are guaranteed (null
   // when request-log retention is disabled).
   rawMetricsSince: z.string().nullable().optional(),
@@ -147,6 +173,8 @@ export type DailyReportRow = z.input<typeof DailyReportRowSchema>;
 export type ModelCostEntry = z.infer<typeof ModelCostEntrySchema>;
 export type UseragentCostEntry = z.infer<typeof UseragentCostEntrySchema>;
 export type AccountCostEntry = z.infer<typeof AccountCostEntrySchema>;
+export type UsageAccountKind = z.infer<typeof UsageAccountKindSchema>;
+export type UsageAccountMonthlyEntry = z.infer<typeof UsageAccountMonthlyEntrySchema>;
 export type MonthlyModelEntry = z.infer<typeof MonthlyModelEntrySchema>;
 export type MonthlyUsageEntry = z.infer<typeof MonthlyUsageEntrySchema>;
 export type ReportSummary = z.infer<typeof ReportSummarySchema>;

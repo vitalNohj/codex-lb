@@ -13,7 +13,12 @@ from app.core.exceptions import DashboardBadRequestError
 from app.dependencies import ReportsContext, get_reports_caches, get_reports_context
 from app.modules.reports.cache import ReportCacheKey, ReportsCaches
 from app.modules.reports.repository import DailyReportRangeTooLargeError
-from app.modules.reports.schemas import ReportsOptionsResponse, ReportsResponse, ThreadIdentityResponse
+from app.modules.reports.schemas import (
+    ReportsOptionsResponse,
+    ReportsResponse,
+    ThreadIdentityResponse,
+    UsageAccountMonthlyResponse,
+)
 from app.modules.reports.service import InvalidReportDateRangeError, resolve_report_range
 
 router = APIRouter(
@@ -83,6 +88,19 @@ async def get_thread_identity(
         raise DashboardBadRequestError(str(exc), code="invalid_report_date_range") from exc
     except DailyReportRangeTooLargeError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/monthly-by-account", response_model=UsageAccountMonthlyResponse)
+async def get_monthly_by_account(
+    context: ReportsContext = Depends(get_reports_context),
+    usage_account: Annotated[list[str] | None, Query()] = None,
+) -> UsageAccountMonthlyResponse:
+    """Lifetime usage per UTC month per usage account: every Codex account
+    and every sidecar sign-in (``sidecar:<provider>:<auth_index>``), plus
+    sidecar sources without a known sign-in and unattributed traffic. Cost,
+    input, cached input, output and reasoning tokens, requests and errors,
+    from the permanent daily rollups."""
+    return await context.service.get_monthly_by_account(usage_account)
 
 
 @router.get("/options", response_model=ReportsOptionsResponse)

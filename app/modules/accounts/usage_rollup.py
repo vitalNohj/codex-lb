@@ -51,6 +51,9 @@ FOLD_SLICE = timedelta(days=7)
 
 _STATE_ROW_ID = 1
 _EPOCH = datetime(1970, 1, 1)
+# Usage-account backfill watermark of a store with nothing to backfill (UTC
+# midnight, past any bucket): see `_state_bootstrap_stmt`.
+USAGE_ACCOUNT_BACKFILL_COMPLETE = datetime(9999, 1, 1)
 _EXCLUDED_REQUEST_KINDS = ("warmup", "limit_warmup")
 
 
@@ -323,10 +326,16 @@ def _state_bootstrap_stmt(session: AsyncSession):
     # THIS (post-cancelled_count) code is never legacy-suspect. Old code's
     # bootstrap omits the column and gets the epoch server default, which is
     # exactly what marks its post-migration backfill for repair (#1552).
+    # `usage_account_backfilled_through` is "complete" for the same reason:
+    # every rollup row of a store bootstrapped by this code is folded with
+    # its usage account, so nothing is pending. The migration's epoch server
+    # default (existing rows, or a row an older replica bootstraps) arms the
+    # usage-account backfill instead.
     stmt = _insert_fn(session)(AccountUsageRollupState).values(
         id=_STATE_ROW_ID,
         folded_through=_EPOCH,
         upgrade_repair_from=None,
+        usage_account_backfilled_through=USAGE_ACCOUNT_BACKFILL_COMPLETE,
     )
     return stmt.on_conflict_do_nothing(index_elements=[AccountUsageRollupState.id])
 

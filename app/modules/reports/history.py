@@ -92,6 +92,8 @@ from app.modules.accounts.usage_time_rollup import (
     WARMUP_REQUEST_KINDS,
     epoch_seconds,
     to_dimension,
+    usage_account_expr,
+    usage_account_read_expr,
 )
 from app.modules.accounts.usage_time_rollup_read import (
     _greatest_fn,
@@ -162,11 +164,14 @@ def _rollup_dimension_filters(
     account_ids: list[str] | None,
     model: str | None,
     api_key_ids: list[str] | None,
+    exclude_deleted: bool = False,
 ) -> list[ColumnElement[bool]]:
     """Report filters translated to rollup dimension clauses (sentinel
     encoding applied at the boundary). User-agent filtering is absent on
     purpose — callers must not take the rollup path for it."""
     clauses: list[ColumnElement[bool]] = []
+    if exclude_deleted:
+        clauses.append(table.is_deleted.is_(False))
     if account_ids:
         clauses.append(table.account_id.in_([to_dimension(account_id) for account_id in account_ids]))
     if model:
@@ -182,6 +187,7 @@ def _raw_dimension_filters(
     model: str | None,
     useragent_group: str | None,
     api_key_ids: list[str] | None,
+    exclude_deleted: bool = False,
 ) -> list[ColumnElement[bool]]:
     """The full legacy raw row filter (normal-traffic clause plus every
     report filter — raw is the only store holding the user-agent)."""
@@ -200,13 +206,15 @@ def _raw_dimension_filters(
         clauses.append(useragent_group_clause)
     if api_key_ids:
         clauses.append(_RAW.api_key_id.in_(api_key_ids))
+    if exclude_deleted:
+        clauses.append(_RAW.deleted_at.is_(None))
     return clauses
 
 
 def _measure_columns(session: AsyncSession, table, *, month: bool) -> list:
     """Uniform branch row shape: (month?, requests, input_tokens,
     output_tokens, reasoning_tokens, reasoning_known, cached_tokens,
-    cost_usd, errors, cancelled, account_id, model)."""
+    cost_usd, errors, cancelled, account_id, model, usage_account)."""
     columns: list = []
     if month:
         if table is _DAILY:
@@ -255,6 +263,7 @@ def _rollup_branch(
         [
             _unmap_dimension_expr(table.account_id).label("account_id"),
             _unmap_dimension_expr(table.model).label("model"),
+            usage_account_read_expr(table).label("usage_account"),
         ]
     )
     return select(*columns).select_from(_STATE).join(table, and_(*conditions)).where(_STATE.id == _STATE_ROW_ID)
@@ -269,6 +278,7 @@ def _daily_branch(
     model: str | None,
     api_key_ids: list[str] | None,
     month: bool,
+    exclude_deleted: bool = False,
 ) -> Select:
     """Whole UTC days below the (state-relative) daily watermark.
 
@@ -285,7 +295,9 @@ def _daily_branch(
         _DAILY.day_epoch >= epoch_seconds(ceil_to_grid(since, DAILY_BUCKET_SECONDS)),
         _DAILY.day_epoch < until_bound,
         _DAILY.request_kind.not_in(WARMUP_REQUEST_KINDS),
-        *_rollup_dimension_filters(_DAILY, account_ids=account_ids, model=model, api_key_ids=api_key_ids),
+        *_rollup_dimension_filters(
+            _DAILY, account_ids=account_ids, model=model, api_key_ids=api_key_ids, exclude_deleted=exclude_deleted
+        ),
     ]
     return _rollup_branch(session, _DAILY, conditions, month=month)
 
@@ -300,6 +312,7 @@ def _hourly_branch(
     api_key_ids: list[str] | None,
     month: bool,
     whole_days_only: bool = False,
+    exclude_deleted: bool = False,
 ) -> Select:
     """Whole hours of the rolled region, optionally excluding the days the
     daily branch covers.
@@ -339,7 +352,9 @@ def _hourly_branch(
     conditions.extend(
         [
             _HOURLY.request_kind.not_in(WARMUP_REQUEST_KINDS),
-            *_rollup_dimension_filters(_HOURLY, account_ids=account_ids, model=model, api_key_ids=api_key_ids),
+            *_rollup_dimension_filters(
+                _HOURLY, account_ids=account_ids, model=model, api_key_ids=api_key_ids, exclude_deleted=exclude_deleted
+            ),
         ]
     )
     return _rollup_branch(session, _HOURLY, conditions, month=month)
@@ -372,6 +387,7 @@ def _raw_branches(
     useragent_group: str | None,
     api_key_ids: list[str] | None,
     month: bool,
+    exclude_deleted: bool = False,
 ) -> list[Select]:
     """The exact raw complement of the rolled region as two disjoint
     ``requested_at`` ranges: the sub-hour leading edge and the tail from the
@@ -385,6 +401,7 @@ def _raw_branches(
             model=model,
             useragent_group=useragent_group,
             api_key_ids=api_key_ids,
+            exclude_deleted=exclude_deleted,
         ),
     ]
     reasoning_known = case((_RAW.reasoning_tokens.is_(None), 0), else_=1)
@@ -404,6 +421,7 @@ def _raw_branches(
             case((_RAW.status == CANCELLED_STATUS, 1), else_=0).label("cancelled"),
             _RAW.account_id.label("account_id"),
             _RAW.model.label("model"),
+            usage_account_expr(_RAW).label("usage_account"),
         ]
     )
     head = select(*columns).where(
@@ -425,6 +443,7 @@ def history_window_union(
     useragent_group: str | None = None,
     api_key_ids: list[str] | None = None,
     month: bool = False,
+    exclude_deleted: bool = False,
 ) -> CompoundSelect:
     """UNION ALL of pre-aggregated measure rows over ``[since, until)``:
     daily rollups for whole UTC days, hourly rollups for the remaining
@@ -435,13 +454,30 @@ def history_window_union(
     ``model IS NOT NULL`` filter on the union's subquery (NULL models are
     already labelled NULL by the sentinel unmapping); measures the rollups
     do not hold must come from raw-only statements.
+
+    ``exclude_deleted=True`` drops soft-deleted rows on every branch (the
+    dashboard lifetime semantics); the reports reads keep them.
     """
     branches = [
         _daily_branch(
-            session, since, until, month=month, account_ids=account_ids, model=model, api_key_ids=api_key_ids
+            session,
+            since,
+            until,
+            month=month,
+            account_ids=account_ids,
+            model=model,
+            api_key_ids=api_key_ids,
+            exclude_deleted=exclude_deleted,
         ),
         _hourly_branch(
-            session, since, until, month=month, account_ids=account_ids, model=model, api_key_ids=api_key_ids
+            session,
+            since,
+            until,
+            month=month,
+            account_ids=account_ids,
+            model=model,
+            api_key_ids=api_key_ids,
+            exclude_deleted=exclude_deleted,
         ),
         *_raw_branches(
             session,
@@ -452,6 +488,7 @@ def history_window_union(
             useragent_group=useragent_group,
             api_key_ids=api_key_ids,
             month=month,
+            exclude_deleted=exclude_deleted,
         ),
     ]
     return union_all(*branches)
@@ -495,11 +532,6 @@ def history_series_union(
     unions (see ``ReportsRepository._rollup_daily_rows``). The
     summary/monthly reads are UTC-bucketed and need no partitioning.
     """
-    rollup_kwargs = {
-        "account_ids": account_ids,
-        "model": model,
-        "api_key_ids": api_key_ids,
-    }
 
     def label_columns(table, is_raw: bool) -> list:
         if is_raw:
@@ -557,7 +589,7 @@ def history_series_union(
             _DAILY.day_epoch >= epoch_seconds(ceil_to_grid(since, DAILY_BUCKET_SECONDS)),
             _DAILY.day_epoch < daily_hi,
             _DAILY.request_kind.not_in(WARMUP_REQUEST_KINDS),
-            *_rollup_dimension_filters(_DAILY, **rollup_kwargs),
+            *_rollup_dimension_filters(_DAILY, account_ids=account_ids, model=model, api_key_ids=api_key_ids),
         ]
         daily_select = branch_columns(_DAILY, is_raw=False)
         branches.append(
@@ -575,7 +607,7 @@ def history_series_union(
     hourly_conditions.extend(
         [
             _HOURLY.request_kind.not_in(WARMUP_REQUEST_KINDS),
-            *_rollup_dimension_filters(_HOURLY, **rollup_kwargs),
+            *_rollup_dimension_filters(_HOURLY, account_ids=account_ids, model=model, api_key_ids=api_key_ids),
         ]
     )
     hourly_select = branch_columns(_HOURLY, is_raw=False)

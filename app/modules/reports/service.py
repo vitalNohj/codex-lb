@@ -5,11 +5,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.core.retention.job import get_effective_retention
 from app.core.utils.time import to_utc_naive, utcnow
+from app.modules.accounts.usage_accounts import LIFETIME_START
 from app.modules.reports.repository import (
     MAX_DAILY_REPORT_DAYS,
     MAX_SPEED_REPORT_DAYS,
     DailyReportRangeTooLargeError,
     ReportsRepository,
+    UsageAccountMonthlyRow,
 )
 from app.modules.reports.schemas import (
     AccountCostEntry,
@@ -24,6 +26,8 @@ from app.modules.reports.schemas import (
     ReportSummary,
     ThreadIdentityFacet,
     ThreadIdentityResponse,
+    UsageAccountMonthlyEntry,
+    UsageAccountMonthlyResponse,
     UserAgentCostEntry,
 )
 from app.modules.reports.thread_identity import (
@@ -122,6 +126,12 @@ class ReportsService:
         monthly_rows = await self._repository.aggregate_monthly(
             start_at, end_at, account_ids, model, useragent_group, api_key_ids
         )
+        monthly_by_account = [
+            _usage_account_month_entry(row)
+            for row in await self._repository.aggregate_monthly_by_usage_account(
+                start_at, end_at, account_ids, model, useragent_group, api_key_ids
+            )
+        ]
 
         monthly: list[MonthlyUsageEntry] = []
         monthly_by_month: dict[str, MonthlyUsageEntry] = {}
@@ -215,9 +225,13 @@ class ReportsService:
                     alias=a.alias,
                     cost_usd=round(a.cost_usd, 4),
                     requests=a.request_count,
+                    usage_account=a.usage_account,
+                    name=a.name,
+                    kind=a.kind,
                 )
                 for a in by_account
             ],
+            monthly_by_account=monthly_by_account,
             by_useragent=[
                 UserAgentCostEntry(
                     useragent=u.useragent_group,
@@ -272,6 +286,15 @@ class ReportsService:
             unkeyed=unkeyed,
         )
 
+    async def get_monthly_by_account(self, usage_accounts: list[str] | None = None) -> UsageAccountMonthlyResponse:
+        """Lifetime per UTC month per usage account (every Codex account and
+        sidecar sign-in), soft-deleted history included like the reports."""
+        rows = await self._repository.aggregate_monthly_by_usage_account(LIFETIME_START, utcnow())
+        wanted = set(usage_accounts or ())
+        return UsageAccountMonthlyResponse(
+            months=[_usage_account_month_entry(row) for row in rows if not wanted or row.usage_account in wanted]
+        )
+
     async def get_options(
         self,
         start_date: date | None = None,
@@ -295,6 +318,22 @@ class ReportsService:
                 earliest_activity_at.date().isoformat() if earliest_activity_at is not None else None
             ),
         )
+
+
+def _usage_account_month_entry(row: UsageAccountMonthlyRow) -> UsageAccountMonthlyEntry:
+    return UsageAccountMonthlyEntry(
+        month=row.month,
+        usage_account=row.usage_account,
+        name=row.name,
+        kind=row.kind,
+        requests=row.requests,
+        errors=row.errors,
+        input_tokens=row.input_tokens,
+        cached_input_tokens=row.cached_input_tokens,
+        output_tokens=row.output_tokens,
+        reasoning_tokens=row.reasoning_tokens,
+        cost_usd=round(row.cost_usd, 4),
+    )
 
 
 def resolve_report_range(

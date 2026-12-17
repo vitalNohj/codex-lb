@@ -17,6 +17,7 @@ from app.modules.accounts.openrouter_sidecar_summary import build_openrouter_sid
 from app.modules.accounts.orcarouter_sidecar_summary import build_orcarouter_sidecar_summary
 from app.modules.accounts.schemas import AccountRequestUsage
 from app.modules.accounts.sidecar_summary import build_claude_sidecar_summary
+from app.modules.accounts.usage_accounts import attach_sidecar_auth_usage
 from app.modules.claude_sidecar.quota import snapshot_from_json
 from app.modules.claude_sidecar.usage_estimates import SECONDARY_WINDOW, build_claude_usage_estimates
 from app.modules.claude_sidecar.usage_repository import ClaudeSidecarUsageRepository
@@ -153,6 +154,7 @@ class DashboardService:
         if omniroute_sidecar is not None:
             account_summaries.append(omniroute_sidecar)
         account_summaries.extend(await self._build_cliproxy_provider_summaries())
+        attach_sidecar_auth_usage(account_summaries, await self._repo.request_usage_summaries_by_usage_account())
 
         primary_rows_raw = _rows_from_latest(primary_usage)
         secondary_rows_raw = _rows_from_latest(secondary_usage)

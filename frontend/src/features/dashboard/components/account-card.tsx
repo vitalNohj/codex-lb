@@ -11,6 +11,7 @@ import { useClaudeSidecarAccountPause } from "@/features/settings/hooks/use-sett
 import { QuotaBar } from "@/components/quota-bar";
 import { StatusBadge } from "@/components/status-badge";
 import { ExcludedModelsRail } from "@/features/dashboard/components/excluded-models-rail";
+import { SidecarAuthLifetimeUsage } from "@/features/dashboard/components/sidecar-auth-lifetime-usage";
 import {
   accountSubscriptionCredits,
   formatCreditValue,
@@ -407,6 +408,8 @@ export function ClaudeAuthCard({
         </div>
       )}
 
+      <SidecarAuthLifetimeUsage auth={auth} className="mt-3" />
+
       {/* Reasoning effort override occupies the warm-up slot */}
       <div className="mt-3">
         <SidecarEffortSelect provider={account.provider} accountId={account.accountId} />
@@ -460,6 +463,7 @@ function CliproxyProviderAuths({ account }: { account: AccountSummary }) {
               <StatusBadge status={cliproxyAuthBadgeStatus(auth, account.status)} />
             </div>
             <CliproxyAuthQuotaBars title={title} windows={auth.quotaWindows ?? []} />
+            <SidecarAuthLifetimeUsage auth={auth} />
           </div>
         );
       })}
@@ -585,6 +589,7 @@ function SyntheticAccountCard({
                       resetLabel={formatQuotaResetLabel(auth.resetAtSecondary ?? null)}
                     />
                   </div>
+                  <SidecarAuthLifetimeUsage auth={auth} />
                 </div>
               );
             })}

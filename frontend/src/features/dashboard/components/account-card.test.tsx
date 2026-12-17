@@ -684,6 +684,57 @@ describe("AccountCard", () => {
     expect(screen.getByText("Weekly")).toBeInTheDocument();
   });
 
+  it("shows each sidecar sign-in's own lifetime usage", () => {
+    const account = createAccountSummary({
+      accountId: "claude-sidecar",
+      displayName: "CLI Proxy API",
+      planType: "claude",
+      status: "active",
+      synthetic: true,
+      kind: "sidecar",
+      provider: "claude",
+      usage: null,
+      sidecarAuths: [
+        {
+          name: "claude-1",
+          authIndex: "c954787e3fa69f28",
+          email: "first@example.com",
+          provider: "claude",
+          paused: false,
+          quotaExceeded: false,
+          modelsExceeded: [],
+          excludedModels: [],
+          excludedModelsState: "available",
+          success: 0,
+          failed: 0,
+          requestUsage: { requestCount: 265_784, totalTokens: 12_500_000_000, cachedInputTokens: 0, totalCostUsd: 26_171.91 },
+        },
+        {
+          name: "claude-2",
+          authIndex: "8ad15abeed3667b4",
+          email: "second@example.com",
+          provider: "claude",
+          paused: false,
+          quotaExceeded: false,
+          modelsExceeded: [],
+          excludedModels: [],
+          excludedModelsState: "available",
+          success: 0,
+          failed: 0,
+          requestUsage: null,
+        },
+      ],
+    });
+
+    renderWithProviders(<AccountCard account={account} />);
+
+    const usage = screen.getAllByTestId("sidecar-auth-lifetime-usage");
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toHaveTextContent("Lifetime");
+    expect(usage[0]).toHaveTextContent("265.78K req | 12.5B tok");
+    expect(usage[0]).toHaveTextContent("$26,171.91");
+  });
+
   it("shows OpenRouter health and requests without a model count", () => {
     const openRouter = createAccountSummary({
       accountId: "openrouter-sidecar",

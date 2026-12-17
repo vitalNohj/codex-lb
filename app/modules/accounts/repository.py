@@ -149,7 +149,8 @@ _EMPTY_REQUEST_USAGE_SUMMARY = AccountRequestUsageSummary(
 # accounts load.
 _SUMMARY_CACHE_TTL_SECONDS = 30.0
 _SUMMARY_CACHE_MAX_ENTRIES = 64
-#: ``("account", account ids)`` or ``("source", sources)``; ``None`` ids mean every account.
+#: ``("account", account ids)``, ``("source", sources)`` or ``("usage_account", None)``;
+#: ``None`` ids mean every account.
 _SummaryCacheKey = tuple[str, tuple[str, ...] | None]
 _request_usage_summary_cache: dict[_SummaryCacheKey, tuple[dict[str, AccountRequestUsageSummary], float]] = {}
 # Invalidation generation: a fill that was already computing when a clear
@@ -313,6 +314,36 @@ class AccountsRepository:
                 cached_input_tokens=cached_total,
                 total_cost_usd=round(float(total_cost_usd), 6),
             )
+        if ttl_seconds > 0:
+            _store_request_usage_summaries(cache_key, summaries, ttl_seconds, generation)
+            return dict(summaries)
+        return summaries
+
+    async def request_usage_summaries_by_usage_account(self) -> dict[str, AccountRequestUsageSummary]:
+        """Lifetime request usage per usage account (Codex account, sidecar
+        sign-in, or source - see ``usage_time_rollup.usage_account_identity``)
+        from the permanent hourly/daily rollups plus the raw tail, soft-deleted
+        rows excluded. The sidecar sign-ins' lifetime numbers; Codex accounts
+        keep ``list_request_usage_summary_by_account``."""
+        from app.modules.accounts.usage_accounts import lifetime_totals_by_usage_account
+
+        ttl_seconds = _SUMMARY_CACHE_TTL_SECONDS
+        cache_key: _SummaryCacheKey = ("usage_account", None)
+        generation = _summary_cache_generation
+        if ttl_seconds > 0:
+            cached = _cached_request_usage_summaries(cache_key)
+            if cached is not None:
+                return dict(cached)
+        totals = await lifetime_totals_by_usage_account(self._session)
+        summaries = {
+            identity: AccountRequestUsageSummary(
+                request_count=row.requests,
+                total_tokens=row.input_tokens + row.output_tokens,
+                cached_input_tokens=max(0, min(row.cached_input_tokens, row.input_tokens)),
+                total_cost_usd=round(row.cost_usd, 6),
+            )
+            for identity, row in totals.items()
+        }
         if ttl_seconds > 0:
             _store_request_usage_summaries(cache_key, summaries, ttl_seconds, generation)
             return dict(summaries)

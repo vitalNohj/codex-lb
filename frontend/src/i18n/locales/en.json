@@ -2283,5 +2283,19 @@
   "organisation.automaticAccounts.secret.warning": "Copy it now. It is shown once and cannot be read again; if you lose it, replace the credential.",
   "organisation.automaticAccounts.secret.copy": "Copy credential",
   "organisation.errors.scim_token_not_found": "That credential no longer exists.",
-  "accounts.importDialog.selectedFiles": "Selected files"
+  "accounts.importDialog.selectedFiles": "Selected files",
+  "reports.accountMonthly.title": "Usage by Account per Month",
+  "reports.accountMonthly.description": "Every Codex account and sidecar sign-in. Open an account to see its months.",
+  "reports.accountMonthly.toggleAria": "Show months for {{account}}",
+  "reports.accountMonthly.columns.account": "Account",
+  "reports.accountMonthly.kinds.codex": "Codex account",
+  "reports.accountMonthly.kinds.sidecar": "Sidecar sign-in",
+  "reports.accountMonthly.kinds.source": "Sidecar (sign-in unknown)",
+  "reports.accountMonthly.kinds.unattributed": "Unattributed",
+  "reports.accountMonthly.csvColumns.month": "Month",
+  "reports.accountMonthly.csvColumns.account": "Account",
+  "reports.accountMonthly.csvColumns.usageAccount": "Usage Account ID",
+  "reports.accountMonthly.csvColumns.kind": "Kind",
+  "dashboard.sidecarAuth.lifetimeUsage": "Lifetime",
+  "dashboard.sidecarAuth.lifetimeUsageValue": "{{requests}} req | {{tokens}} tok | {{cost}}"
 }

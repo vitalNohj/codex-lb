@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
+from unittest.mock import ANY
 
 import pytest
 
@@ -97,12 +98,18 @@ async def test_reports_api_returns_null_account_bucket(async_client, db_setup):
             "alias": None,
             "costUsd": 0.35,
             "requests": 1,
+            "usageAccount": "acc_reports",
+            "name": "reports@example.com",
+            "kind": "codex",
         },
         {
             "accountId": None,
             "alias": None,
             "costUsd": 0.2,
             "requests": 1,
+            "usageAccount": "unattributed",
+            "name": "Unattributed",
+            "kind": "unattributed",
         },
     ]
 
@@ -512,6 +519,9 @@ async def test_reports_api_includes_preserved_deleted_account_history(async_clie
             "alias": None,
             "costUsd": 0.42,
             "requests": 1,
+            "usageAccount": "unattributed",
+            "name": "Unattributed",
+            "kind": "unattributed",
         }
     ]
 
@@ -1391,6 +1401,9 @@ async def test_reports_api_excludes_warmup_logs(async_client, db_setup):
             "alias": None,
             "costUsd": 0.4,
             "requests": 1,
+            "usageAccount": "acc_reports_warmup",
+            "name": ANY,
+            "kind": "codex",
         }
     ]
 
@@ -1463,6 +1476,9 @@ async def test_reports_api_applies_account_and_model_filters(async_client, db_se
             "alias": None,
             "costUsd": 0.8,
             "requests": 1,
+            "usageAccount": "acc_reports_filter_a",
+            "name": ANY,
+            "kind": "codex",
         }
     ]
     assert payload["byModel"] == [{"model": "gpt-5.1", "costUsd": 0.8, "requests": 1, "percentage": 100.0}]
@@ -1518,6 +1534,9 @@ async def test_reports_api_includes_unpriced_models_in_model_breakdown(async_cli
             "alias": None,
             "costUsd": 0.8,
             "requests": 2,
+            "usageAccount": "acc_reports_unpriced",
+            "name": ANY,
+            "kind": "codex",
         }
     ]
 

@@ -8,6 +8,7 @@ import { SidecarEffortSelect } from "@/features/accounts/components/sidecar-effo
 import { ExcludedModelsEditor } from "@/features/settings/components/excluded-models-editor";
 import { SessionAffinityToggle } from "@/features/settings/components/session-affinity-toggle";
 import type { AccountSummary, SidecarAuthAccount } from "@/features/accounts/schemas";
+import { SidecarAuthLifetimeUsage } from "@/features/dashboard/components/sidecar-auth-lifetime-usage";
 import {
   useClaudeSidecarAccountExcludedModels,
   useClaudeSidecarAccountPause,
@@ -211,6 +212,7 @@ export function SyntheticAccountDetail({ account, busy }: { account: AccountSumm
                         : ""}
                     </div>
                     )}
+                    <SidecarAuthLifetimeUsage auth={auth} className="justify-start" />
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-2">

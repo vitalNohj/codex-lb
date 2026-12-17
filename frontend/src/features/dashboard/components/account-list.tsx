@@ -18,6 +18,7 @@ import {
 import type { AccountSummary } from "@/features/dashboard/schemas";
 import { isClaudeSidecar, isCliproxyProviderAccount } from "@/features/dashboard/utils";
 import type { SidecarAuthAccount } from "@/features/accounts/schemas";
+import { SidecarAuthLifetimeUsage } from "@/features/dashboard/components/sidecar-auth-lifetime-usage";
 import { useDateDisplayFormatStore } from "@/hooks/use-date-format";
 import { usePrivacyStore } from "@/hooks/use-privacy";
 import { useSmoothPercent } from "@/hooks/use-smooth-percent";
@@ -564,6 +565,7 @@ function CliproxyAuthListRow({
         <p className="mt-1 truncate text-xs text-muted-foreground">
           {formatSlug(auth.provider ?? account.provider ?? "unknown")} · CLIProxyAPI
         </p>
+        <SidecarAuthLifetimeUsage auth={auth} className="mt-0.5 justify-start" />
       </div>
       <StatusBadge status={status} />
       <span className="text-xs text-muted-foreground">{formatSlug(account.provider ?? "unknown")}</span>
@@ -641,6 +643,7 @@ function ClaudeAuthListRow({
           {providerLabel}
           {exclusionLabels.length > 0 ? ` | Excluded: ${exclusionLabels.join(", ")}` : ""}
         </p>
+        <SidecarAuthLifetimeUsage auth={auth} className="mt-0.5 justify-start" />
       </div>
       <StatusBadge status={status} />
       <span className="text-xs text-muted-foreground">{planLabel}</span>

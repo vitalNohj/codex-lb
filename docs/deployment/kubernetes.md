@@ -72,6 +72,18 @@ is in flight; roll back the schema first, then the image.
 
 Contract: [database-migrations](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/database-migrations).
 
+## Upgrading to the release that adds the usage-account rollup dimension
+
+**Stop the old replicas first.** Revision `20261216_000000_add_usage_account_rollup_dimension`
+widens the primary key of `request_usage_hourly_rollups` and `request_usage_daily_rollups` with a
+`usage_account` column. Earlier releases write those tables with an upsert whose conflict target is
+the old key, which no longer matches a unique constraint, so their folds and soft-delete mirrors fail
+once the migration commits. Nothing is lost or counted twice - a failed fold rolls back and leaves its
+watermark in place, and a new leader folds the same hours later - but an old leader stalls the folds
+and an old pod fails account deletion until it stops. Use any remedy from the sections above: scale to
+zero before `helm upgrade`, run the migration by hand after the old colour is stopped, or stop the old
+colour of a blue/green pair first.
+
 ## Multi-replica behavior
 
 The Helm chart auto-configures HTTP `/responses` owner handoff for multi-replica installs using a headless-service DNS name per pod. The default cluster domain is `cluster.local`; set Helm `clusterDomain` if your cluster uses a different suffix. Override `config.sessionBridgeAdvertiseBaseUrl` only if pods must be reached through a different internal address.

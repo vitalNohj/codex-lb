@@ -73,7 +73,22 @@ from collections.abc import Iterable, Sequence
 from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import BigInteger, ColumnElement, Integer, and_, case, cast, delete, func, insert, select, true, update
+from sqlalchemy import (
+    BigInteger,
+    ColumnElement,
+    Integer,
+    String,
+    and_,
+    case,
+    cast,
+    delete,
+    func,
+    insert,
+    literal,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import SQLCoreOperations
 
@@ -225,6 +240,101 @@ def _dimension_expr(column) -> ColumnElement[str]:
     )
 
 
+# --- Usage-account identity ------------------------------------------------
+#
+# Every request is charged to exactly one usage account, so lifetime and
+# per-account reports cover sidecar traffic (which carries no Codex
+# ``account_id``) as well as Codex traffic. The identity is, in order:
+#
+# 1. the Codex ``account_id`` when it is set;
+# 2. ``sidecar:<sidecar_provider>:<sidecar_auth_index>`` when the CLIProxyAPI
+#    sign-in that served the request is known (one identity per sign-in);
+# 3. ``source:<source>`` when only the sidecar source is known (OpenRouter,
+#    OrcaRouter, an OpenAI-compatible endpoint, or Claude-sidecar rows logged
+#    before the auth index was recorded);
+# 4. ``unattributed`` otherwise.
+#
+# It is stored as the ``usage_account`` dimension of the hourly and daily
+# usage rollups. ``USAGE_ACCOUNT_PENDING`` ('' - never a real identity) marks
+# rollup rows folded before the dimension existed; the usage-account backfill
+# rewrites them and readers resolve any still-pending row with
+# :func:`usage_account_read_expr`.
+USAGE_ACCOUNT_SIDECAR_PREFIX = "sidecar:"
+USAGE_ACCOUNT_SOURCE_PREFIX = "source:"
+USAGE_ACCOUNT_UNATTRIBUTED = "unattributed"
+USAGE_ACCOUNT_PENDING = ""
+_UNKNOWN_SIDECAR_PROVIDER = "unknown"
+
+
+def usage_account_identity(
+    account_id: str | None,
+    source: str | None,
+    sidecar_provider: str | None,
+    sidecar_auth_index: str | None,
+) -> str:
+    """The usage-account identity of one request (see the section note).
+
+    :func:`usage_account_expr` is the SQL mirror; the two must stay identical.
+    """
+    if account_id is not None:
+        return account_id
+    if sidecar_auth_index:
+        return f"{USAGE_ACCOUNT_SIDECAR_PREFIX}{sidecar_provider or _UNKNOWN_SIDECAR_PROVIDER}:{sidecar_auth_index}"
+    if source:
+        return f"{USAGE_ACCOUNT_SOURCE_PREFIX}{source}"
+    return USAGE_ACCOUNT_UNATTRIBUTED
+
+
+def sidecar_usage_account(provider: str | None, auth_index: str) -> str:
+    """Identity of one CLIProxyAPI sign-in."""
+    return usage_account_identity(None, None, provider, auth_index)
+
+
+def is_codex_usage_account(identity: str) -> bool:
+    """Whether an identity is a Codex account id (not a derived identity)."""
+    return not (
+        identity.startswith(USAGE_ACCOUNT_SIDECAR_PREFIX)
+        or identity.startswith(USAGE_ACCOUNT_SOURCE_PREFIX)
+        or identity in (USAGE_ACCOUNT_UNATTRIBUTED, USAGE_ACCOUNT_PENDING)
+    )
+
+
+def usage_account_expr(model=RequestLog) -> ColumnElement[str]:
+    """SQL mirror of :func:`usage_account_identity` over request-log rows."""
+    return case(
+        (model.account_id.is_not(None), model.account_id),
+        (
+            func.coalesce(model.sidecar_auth_index, "") != "",
+            literal(USAGE_ACCOUNT_SIDECAR_PREFIX, String)
+            + func.coalesce(func.nullif(model.sidecar_provider, ""), _UNKNOWN_SIDECAR_PROVIDER)
+            + ":"
+            + model.sidecar_auth_index,
+        ),
+        (func.coalesce(model.source, "") != "", literal(USAGE_ACCOUNT_SOURCE_PREFIX, String) + model.source),
+        else_=USAGE_ACCOUNT_UNATTRIBUTED,
+    )
+
+
+def usage_account_read_expr(table) -> ColumnElement[str]:
+    """A rollup row's usage account, resolving rows the backfill has not
+    reached yet: a pending Codex row is its account; a pending row without
+    an account stays ``unattributed`` until the backfill attributes it."""
+    return case(
+        (
+            table.usage_account == USAGE_ACCOUNT_PENDING,
+            case(
+                (table.account_id == DIMENSION_SENTINEL, USAGE_ACCOUNT_UNATTRIBUTED),
+                (
+                    func.substr(table.account_id, 1, 1) == DIMENSION_SENTINEL,
+                    func.substr(table.account_id, 2),
+                ),
+                else_=table.account_id,
+            ),
+        ),
+        else_=table.usage_account,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class HourlyUsageRollupRow:
     bucket_epoch: int
@@ -234,6 +344,7 @@ class HourlyUsageRollupRow:
     service_tier: str
     request_kind: str
     is_deleted: bool
+    usage_account: str
     request_count: int = 0
     error_count: int = 0
     cancelled_count: int = 0
@@ -256,6 +367,7 @@ class DailyUsageRollupRow:
     service_tier: str
     request_kind: str
     is_deleted: bool
+    usage_account: str
     request_count: int = 0
     error_count: int = 0
     cancelled_count: int = 0
@@ -311,6 +423,7 @@ _HOURLY_KEY_COLUMNS = (
     "service_tier",
     "request_kind",
     "is_deleted",
+    "usage_account",
 )
 _HOURLY_MEASURE_COLUMNS = (
     "request_count",
@@ -333,6 +446,7 @@ _DAILY_KEY_COLUMNS = (
     "service_tier",
     "request_kind",
     "is_deleted",
+    "usage_account",
 )
 _DAILY_MEASURE_COLUMNS = _HOURLY_MEASURE_COLUMNS
 _ERROR_KEY_COLUMNS = ("bucket_epoch", "account_id", "error_code")
@@ -615,6 +729,38 @@ def _hourly_fold_insert(session: AsyncSession, window: tuple[ColumnElement, ...]
     api_key_id = _dimension_expr(RequestLog.api_key_id).label("api_key_id")
     service_tier = _dimension_expr(RequestLog.service_tier).label("service_tier")
     is_deleted = RequestLog.deleted_at.is_not(None).label("is_deleted")
+    usage_account = usage_account_expr().label("usage_account")
+    stmt = (
+        select(
+            bucket,
+            account_id,
+            api_key_id,
+            RequestLog.model,
+            service_tier,
+            RequestLog.request_kind,
+            is_deleted,
+            usage_account,
+            *_hourly_measure_selects(session),
+        )
+        .where(*window)
+        .group_by(
+            bucket,
+            account_id,
+            api_key_id,
+            RequestLog.model,
+            service_tier,
+            RequestLog.request_kind,
+            is_deleted,
+            usage_account,
+        )
+    )
+    return insert(RequestUsageHourlyRollup).from_select(list(_HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS), stmt)
+
+
+def _hourly_measure_selects(session: AsyncSession) -> list[ColumnElement]:
+    """The hourly rollup measures aggregated over request-log rows, in
+    ``_HOURLY_MEASURE_COLUMNS`` order (shared by the fold and the
+    usage-account backfill's raw re-derivation)."""
     output_or_reasoning = func.coalesce(RequestLog.output_tokens, RequestLog.reasoning_tokens, 0)
     # Exact mirror of the usage-summary reader's per-row clamp
     # (`aggregate_usage_metrics_since` / `cached_input_tokens_from_log`):
@@ -629,31 +775,19 @@ def _hourly_fold_insert(session: AsyncSession, window: tuple[ColumnElement, ...]
         (RequestLog.input_tokens.is_(None), greatest(0, RequestLog.cached_input_tokens)),
         else_=greatest(0, least(RequestLog.cached_input_tokens, RequestLog.input_tokens)),
     )
-    stmt = (
-        select(
-            bucket,
-            account_id,
-            api_key_id,
-            RequestLog.model,
-            service_tier,
-            RequestLog.request_kind,
-            is_deleted,
-            func.count(RequestLog.id),
-            func.coalesce(func.sum(case((RequestLog.status.not_in(NON_ERROR_STATUSES), 1), else_=0)), 0),
-            func.coalesce(func.sum(case((RequestLog.status == CANCELLED_STATUS, 1), else_=0)), 0),
-            func.coalesce(func.sum(RequestLog.input_tokens), 0),
-            func.coalesce(func.sum(RequestLog.output_tokens), 0),
-            func.coalesce(func.sum(RequestLog.reasoning_tokens), 0),
-            func.coalesce(func.sum(output_or_reasoning), 0),
-            func.coalesce(func.sum(RequestLog.cached_input_tokens), 0),
-            func.coalesce(func.sum(cached_clamped), 0),
-            func.coalesce(func.sum(RequestLog.cost_usd), 0.0),
-            func.coalesce(func.sum(case((RequestLog.cost_usd.is_not(None), 1), else_=0)), 0),
-        )
-        .where(*window)
-        .group_by(bucket, account_id, api_key_id, RequestLog.model, service_tier, RequestLog.request_kind, is_deleted)
-    )
-    return insert(RequestUsageHourlyRollup).from_select(list(_HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS), stmt)
+    return [
+        func.count(RequestLog.id),
+        func.coalesce(func.sum(case((RequestLog.status.not_in(NON_ERROR_STATUSES), 1), else_=0)), 0),
+        func.coalesce(func.sum(case((RequestLog.status == CANCELLED_STATUS, 1), else_=0)), 0),
+        func.coalesce(func.sum(RequestLog.input_tokens), 0),
+        func.coalesce(func.sum(RequestLog.output_tokens), 0),
+        func.coalesce(func.sum(RequestLog.reasoning_tokens), 0),
+        func.coalesce(func.sum(output_or_reasoning), 0),
+        func.coalesce(func.sum(RequestLog.cached_input_tokens), 0),
+        func.coalesce(func.sum(cached_clamped), 0),
+        func.coalesce(func.sum(RequestLog.cost_usd), 0.0),
+        func.coalesce(func.sum(case((RequestLog.cost_usd.is_not(None), 1), else_=0)), 0),
+    ]
 
 
 def _error_fold_insert(session: AsyncSession, window: tuple[ColumnElement, ...]):
@@ -783,6 +917,7 @@ def _daily_grouped_from_hourly_stmt(session: AsyncSession, window: tuple[int, in
             hourly.service_tier,
             hourly.request_kind,
             hourly.is_deleted,
+            hourly.usage_account,
             func.coalesce(func.sum(hourly.request_count), 0),
             func.coalesce(func.sum(hourly.error_count), 0),
             func.coalesce(func.sum(hourly.cancelled_count), 0),
@@ -807,6 +942,7 @@ def _daily_grouped_from_hourly_stmt(session: AsyncSession, window: tuple[int, in
             hourly.service_tier,
             hourly.request_kind,
             hourly.is_deleted,
+            hourly.usage_account,
         )
     )
 
@@ -1466,6 +1602,15 @@ async def mirror_account_soft_delete_into_time_rollups(session: AsyncSession, ac
     def _rekey(row):
         if isinstance(row, HourlyErrorRollupRow):
             return replace(row, account_id=DIMENSION_SENTINEL)
+        if isinstance(row, HourlyUsageRollupRow | DailyUsageRollupRow):
+            # The detached raw rows (no account, no sidecar identity) derive
+            # `unattributed`; a pending row stays pending.
+            return replace(
+                row,
+                account_id=DIMENSION_SENTINEL,
+                is_deleted=True,
+                usage_account=_rekeyed_usage_account(row.usage_account, USAGE_ACCOUNT_UNATTRIBUTED),
+            )
         return replace(row, account_id=DIMENSION_SENTINEL, is_deleted=True)
 
     await _rekey_account_rows(session, [account_id], _rekey)
@@ -1498,4 +1643,21 @@ async def merge_time_rollups_into(session: AsyncSession, canonical_account_id: s
 
     await rekey_report_accounts(session, duplicate_ids, canonical_account_id)
     canonical_dimension = to_dimension(canonical_account_id)
-    await _rekey_account_rows(session, duplicate_ids, lambda row: replace(row, account_id=canonical_dimension))
+
+    def _rekey(row):
+        if isinstance(row, HourlyUsageRollupRow | DailyUsageRollupRow):
+            return replace(
+                row,
+                account_id=canonical_dimension,
+                usage_account=_rekeyed_usage_account(row.usage_account, canonical_account_id),
+            )
+        return replace(row, account_id=canonical_dimension)
+
+    await _rekey_account_rows(session, duplicate_ids, _rekey)
+
+
+def _rekeyed_usage_account(current: str, new_identity: str) -> str:
+    """The usage account of a rekeyed Codex row: what raw re-derivation
+    would give after the mutation; a pending row stays pending (the backfill
+    reads its new account)."""
+    return USAGE_ACCOUNT_PENDING if current == USAGE_ACCOUNT_PENDING else new_identity

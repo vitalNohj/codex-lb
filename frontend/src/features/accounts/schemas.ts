@@ -103,6 +103,8 @@ export const SidecarAuthAccountSchema = z.object({
   confidence: z.string().nullable().optional(),
   quotaWindows: z.array(SidecarQuotaWindowSchema).default([]),
   prepaidCredits: z.number().int().nullable().optional(),
+  // Lifetime request usage of this sign-in (its own usage account).
+  requestUsage: AccountRequestUsageSchema.nullable().optional(),
 });
 
 export const AccountSummarySchema = z.object({
