@@ -57,7 +57,7 @@ from collections.abc import AsyncIterator, Collection, Iterable, Sequence
 from dataclasses import astuple, dataclass, replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, func, literal, select, tuple_, update
+from sqlalchemy import and_, delete, func, literal, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -122,6 +122,10 @@ BACKFILL_MAX_EVENT_KEYS = 100_000
 
 # Rows buffered per fetch of every streamed read.
 _STREAM_ROWS = 10_000
+
+# Rows per DELETE of a page rewrite: their keys (8 values each) stay within
+# the classic 999 bind-parameter limit of SQLite.
+_DELETE_CHUNK_ROWS = 999 // 8
 
 # Cost is a float sum; raw and rollup sums of the same rows can differ in the
 # last bits. Integer measures must match exactly.
@@ -321,8 +325,22 @@ async def _replace(session: AsyncSession, spec: _Table, handled: Sequence, out: 
     if not handled:
         return
     key = tuple_(*(getattr(spec.model, column) for column in spec.key_columns))
-    await session.execute(delete(spec.model).where(key.in_([astuple(row)[:_KEY_WIDTH] for row in handled])))
+    keys = [astuple(row)[:_KEY_WIDTH] for row in handled]
+    for start in range(0, len(keys), _DELETE_CHUNK_ROWS):
+        await session.execute(delete(spec.model).where(key.in_(keys[start : start + _DELETE_CHUNK_ROWS])))
     await spec.add(session, out)
+
+
+def _group_range(table, key_columns: Sequence[str], first: tuple, last: tuple):
+    """``first <= group key <= last`` as one row-value range on the leading
+    primary-key columns, so the database seeks the range in its key index."""
+    columns = [getattr(table, column) for column in key_columns[:_USAGE_ACCOUNT_INDEX]]
+    key = tuple_(*columns)
+
+    def bound(values: tuple):
+        return tuple_(*(literal(value, column.type) for column, value in zip(columns, values, strict=True)))
+
+    return and_(key >= bound(first), key <= bound(last))
 
 
 def _fallback(row):
@@ -381,7 +399,7 @@ async def _backfill_hourly(session: AsyncSession, lo: int, hi: int, raw_from: in
         if split:
             # Raw rows a resolved row of the same group already counts are
             # not part of the pending row.
-            split = _without_resolved(split, await _resolved_parts(session, _HOURLY, split.keys()))
+            split = _without_resolved(split, await _resolved_parts(session, _HOURLY, rows, split.keys()))
         handled: list = []
         out: list = []
         for row in rows:
@@ -471,9 +489,9 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, raw_from: int
         # The pending daily row holds only the hourly contributions that no
         # resolved daily row of the same group already counts (an upgrade
         # that lands mid-day leaves both).
-        split = await _hourly_identity_split(session, {_group_key(row) for row in rows})
+        split = await _hourly_identity_split(session, rows)
         if split:
-            split = _without_resolved(split, await _resolved_parts(session, _DAILY, split.keys()))
+            split = _without_resolved(split, await _resolved_parts(session, _DAILY, rows, split.keys()))
         handled: list = []
         out: list = []
         for row in rows:
@@ -488,42 +506,55 @@ async def _backfill_daily(session: AsyncSession, lo: int, hi: int, raw_from: int
         await _replace(session, _DAILY, handled, out)
 
 
-async def _hourly_identity_split(session: AsyncSession, wanted: Collection[tuple]) -> dict[tuple, dict[str, list]]:
+async def _hourly_identity_split(
+    session: AsyncSession, page: Sequence[DailyUsageRollupRow]
+) -> dict[tuple, dict[str, list]]:
     """Hourly rows summed per (day, dimensions, identity) - the attributed
-    source of each daily row - for the ``wanted`` daily groups only. Rows
-    are streamed from the days the groups span."""
+    source of each daily row - for the groups of one pending daily ``page``.
+
+    The page is a contiguous range of daily group keys, so on each of its
+    days its groups' dimensions lie between the day's first and last page
+    row. For every hour of such a day, that is one primary-key range of the
+    hourly table: each read seeks only the page's groups, never the rest of
+    the day's hourly rows."""
     hourly = RequestUsageHourlyRollup
-    days = [key[0] for key in wanted]
-    stmt = (
-        select(*(getattr(hourly, c) for c in _HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS))
-        .where(hourly.bucket_epoch >= min(days), hourly.bucket_epoch < max(days) + DAILY_BUCKET_SECONDS)
-        .execution_options(yield_per=_STREAM_ROWS)
-    )
+    wanted = {_group_key(row) for row in page}
+    first_last: dict[int, tuple[tuple, tuple]] = {}
+    for row in page:
+        dims = _group_key(row)[1:]
+        first, _ = first_last.get(row.day_epoch, (dims, dims))
+        first_last[row.day_epoch] = (first, dims)
+    columns = [getattr(hourly, c) for c in _HOURLY_KEY_COLUMNS + _HOURLY_MEASURE_COLUMNS]
     split = _Split()
-    async for row in await session.stream(stmt):
-        values = list(row)
-        day = values[0] // DAILY_BUCKET_SECONDS * DAILY_BUCKET_SECONDS
-        key = (day, *values[1:_USAGE_ACCOUNT_INDEX])
-        if key in wanted:
-            split.add(key, values[_USAGE_ACCOUNT_INDEX], values[_KEY_WIDTH:])
+    for day, (first, last) in first_last.items():
+        for hour in range(day, day + DAILY_BUCKET_SECONDS, HOURLY_BUCKET_SECONDS):
+            stmt = (
+                select(*columns)
+                .where(_group_range(hourly, _HOURLY_KEY_COLUMNS, (hour, *first), (hour, *last)))
+                .execution_options(yield_per=_STREAM_ROWS)
+            )
+            async for row in await session.stream(stmt):
+                values = list(row)
+                key = (day, *values[1:_USAGE_ACCOUNT_INDEX])
+                if key in wanted:
+                    split.add(key, values[_USAGE_ACCOUNT_INDEX], values[_KEY_WIDTH:])
     return split.parts
 
 
 # --- shared ------------------------------------------------------------------
 
 
-async def _resolved_parts(session: AsyncSession, spec: _Table, wanted: Collection[tuple]) -> _Split:
+async def _resolved_parts(session: AsyncSession, spec: _Table, page: Sequence, wanted: Collection[tuple]) -> _Split:
     """Measures of the already-resolved rows per identity, for the ``wanted``
-    groups only (unique by the primary key), streamed from the buckets the
-    groups span."""
+    groups of one pending ``page`` only. The page is a contiguous range of
+    group keys, so its resolved siblings are one primary-key range: the read
+    seeks that range, not the page's whole buckets."""
     table = spec.model
-    buckets = [key[0] for key in wanted]
     stmt = (
         select(*(getattr(table, c) for c in spec.key_columns + _HOURLY_MEASURE_COLUMNS))
         .where(
+            _group_range(table, spec.key_columns, _group_key(page[0]), _group_key(page[-1])),
             table.usage_account != USAGE_ACCOUNT_PENDING,
-            spec.bucket >= min(buckets),
-            spec.bucket <= max(buckets),
         )
         .execution_options(yield_per=_STREAM_ROWS)
     )
