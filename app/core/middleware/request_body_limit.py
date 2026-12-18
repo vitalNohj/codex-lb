@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.errors import SCIM_CONTENT_TYPE, dashboard_error, openai_error, scim_error
-from app.core.ingress_limits import MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_RESPONSES_BODY_BYTES
+from app.core.ingress_limits import MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES
 from app.core.middleware.multipart_content_encoding import (
     is_route_owned_multipart_operation,
     multipart_content_encoding_gate_was_applied,
@@ -19,10 +19,17 @@ from app.core.runtime_logging import log_error_response
 
 REQUEST_BODY_TOO_LARGE_MESSAGE = "Request body exceeds the maximum allowed size"
 
-_RESPONSES_INGRESS_PATHS = frozenset(
+# Routes whose clients resend the whole conversation (every inline image
+# included) on each turn. Matched exactly after stripping a trailing slash, so
+# sub-routes such as ``/v1/responses/compact`` keep the general budget.
+_WHOLE_CONVERSATION_INGRESS_PATHS = frozenset(
     {
         "/backend-api/codex/responses",
         "/v1/responses",
+        # Owner-replica forward of an HTTP-bridged Responses or Chat
+        # Completions turn; it carries the same whole-conversation payload.
+        "/internal/bridge/responses",
+        "/v1/chat/completions",
     }
 )
 _OPENAI_INGRESS_PATH_PREFIXES = (
@@ -41,8 +48,8 @@ class _RequestBodyTooLarge(Exception):
 
 
 def request_body_limit_for_path(path: str) -> int:
-    if path.rstrip("/") in _RESPONSES_INGRESS_PATHS:
-        return max(MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_RESPONSES_BODY_BYTES)
+    if path.rstrip("/") in _WHOLE_CONVERSATION_INGRESS_PATHS:
+        return max(MAX_DECOMPRESSED_BODY_BYTES, MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES)
     return MAX_DECOMPRESSED_BODY_BYTES
 
 

@@ -7,7 +7,7 @@
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-http-version" "1.1" }}
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-buffering" "off" }}
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-request-buffering" "off" }}
-{{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-body-size" "50m" }}
+{{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-body-size" "128m" }}
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-read-timeout" "3600" }}
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-send-timeout" "3600" }}
 {{- $_ := set $baseAnnotations "nginx.ingress.kubernetes.io/proxy-next-upstream" "error" }}

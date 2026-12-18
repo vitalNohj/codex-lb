@@ -425,7 +425,7 @@ def test_staging_and_prod_overlays_render_coherent_nginx_annotation_set() -> Non
             assert annotations["nginx.ingress.kubernetes.io/proxy-request-buffering"] == "off"
             assert annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"] == "3600"
             assert annotations["nginx.ingress.kubernetes.io/proxy-send-timeout"] == "3600"
-            assert annotations["nginx.ingress.kubernetes.io/proxy-body-size"] == "50m"
+            assert annotations["nginx.ingress.kubernetes.io/proxy-body-size"] == "128m"
             assert "nginx.ingress.kubernetes.io/upstream-hash-by" in annotations
             assert "nginx.ingress.kubernetes.io/configuration-snippet" not in annotations
 

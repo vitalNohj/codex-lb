@@ -45,6 +45,13 @@ _BRIDGE_UNSAFE_HEADER_NAMES = frozenset(
 )
 _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.ACCEPT_ENCODING})
 _LEGACY_SIGNATURE_DELIMITER = "|"
+_OWNER_FORWARD_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+_OWNER_FORWARD_ENCODE_SLICE_CHARS = 1024 * 1024
+# A lone surrogate (from a client's JSON ``\ud800`` escape) has no UTF-8 form.
+# It can only occur inside a JSON string token, where ``backslashreplace``
+# writes it as the same ``\ud800`` escape, so the owner parses the same string
+# without a second full-body encoding pass.
+_OWNER_FORWARD_ENCODE_ERRORS = "backslashreplace"
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
@@ -198,11 +205,18 @@ class HTTPBridgeOwnerClient:
             on_response_wait()
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             request_url = f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}"
-            request_payload = payload.model_dump_for_forwarding()
+            # Sign before encoding, so the signing dumps never coexist with
+            # the wire body. The body is built inline and never bound to a
+            # local: this generator stays suspended across every owner SSE
+            # event, and a local would keep the whole encoded request alive
+            # for the full stream after aiohttp has sent and released it.
             request_headers = build_owner_forward_headers(headers=headers, payload=payload, context=context)
             request_context = session.post(
                 request_url,
-                json=request_payload,
+                data=aiohttp.BytesPayload(
+                    owner_forward_body(payload.model_dump_for_forwarding()),
+                    content_type="application/json",
+                ),
                 headers=request_headers,
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             )
@@ -285,6 +299,39 @@ class HTTPBridgeOwnerClient:
                     # the owner; origin must not release or replay.
                     on_request_dispatched()
                 raise
+
+
+def owner_forward_body(payload_dump: JsonObject) -> bytearray:
+    """Encode the owner-forward body as compact UTF-8 JSON.
+
+    The owner replica applies the same whole-conversation ingress budget as
+    the public route that admitted the turn. aiohttp's default ``json.dumps``
+    escapes every non-ASCII character (up to 6x for CJK text) and adds
+    separator spaces, so a turn admitted near the budget could be refused with
+    413 only when it is routed to another replica. Compact UTF-8 keeps the
+    re-serialized body close to the client's own encoding.
+
+    The body is encoded chunk by chunk instead of through one ``json.dumps``
+    string: CPython stores a whole ``str`` at the width of its widest
+    character, so one emoji would make a near-128 MiB string of base64 image
+    data occupy about 512 MiB. Each chunk here is one JSON token, so a long
+    ASCII image string stays one byte per character. Each token is appended
+    to one ``bytearray`` as it is produced, so no per-token ``bytes`` objects
+    stay alive, and the buffer is posted as is, without a final copy.
+    Peak extra memory is therefore about the body size plus one token,
+    lone surrogates included.
+    """
+
+    body = bytearray()
+    for chunk in _OWNER_FORWARD_JSON_ENCODER.iterencode(payload_dump):
+        # Slice a large token (an inline image) so its encoded copy never
+        # exists whole next to the token and the growing body.
+        for start in range(0, len(chunk), _OWNER_FORWARD_ENCODE_SLICE_CHARS):
+            body += chunk[start : start + _OWNER_FORWARD_ENCODE_SLICE_CHARS].encode(
+                "utf-8",
+                _OWNER_FORWARD_ENCODE_ERRORS,
+            )
+    return body
 
 
 def build_owner_forward_headers(

@@ -24,6 +24,20 @@ payload. Invalid payloads MUST return a 4xx response with an OpenAI error envelo
 - **WHEN** the client sends `{ "model": "gpt-4.1", "messages": [{"role":"user","content":"hi"}] }`
 - **THEN** the service accepts the request and begins a response (streaming or non-streaming based on `stream`)
 
+### Requirement: Chat Completions HTTP ingress uses the whole-conversation budget
+
+Chat Completions clients resend the whole conversation, every inline image included, on each turn. HTTP requests to `/v1/chat/completions` and its trailing-slash alias MUST therefore use the same raw and decompressed ingress budget as the Responses routes: the larger of `MAX_DECOMPRESSED_BODY_BYTES` (32 MiB) and `MAX_DECOMPRESSED_WHOLE_CONVERSATION_BODY_BYTES` (128 MiB) in `app/core/ingress_limits.py`. A raw or decompressed body above that budget MUST return HTTP 413 with `error.code = payload_too_large` and `error.type = invalid_request_error` before route logic runs.
+
+#### Scenario: Long chat history with many images is admitted
+
+- **WHEN** a plain or gzip-encoded `/v1/chat/completions` request is larger than 32 MiB but no larger than 128 MiB in both raw and decompressed form
+- **THEN** the ingress guards allow the request to continue to Chat Completions route handling
+
+#### Scenario: Chat body above the whole-conversation budget
+
+- **WHEN** a `/v1/chat/completions` request's raw or decompressed body exceeds 128 MiB
+- **THEN** the service returns HTTP 413 `payload_too_large` without invoking Chat Completions route logic
+
 ### Requirement: Enforce message content type rules
 The service MUST enforce role-specific message content rules: `system` and `developer` messages MUST contain text-only content, while `user` messages MAY contain text, image, or file content parts per OpenAI chat spec. Unsupported content types MUST return an OpenAI error envelope.
 
