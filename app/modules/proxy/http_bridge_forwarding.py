@@ -205,11 +205,18 @@ class HTTPBridgeOwnerClient:
             on_response_wait()
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             request_url = f"{owner_endpoint}{HTTP_BRIDGE_INTERNAL_FORWARD_PATH}"
-            request_body = owner_forward_body(payload.model_dump_for_forwarding())
+            # Sign before encoding, so the signing dumps never coexist with
+            # the wire body. The body is built inline and never bound to a
+            # local: this generator stays suspended across every owner SSE
+            # event, and a local would keep the whole encoded request alive
+            # for the full stream after aiohttp has sent and released it.
             request_headers = build_owner_forward_headers(headers=headers, payload=payload, context=context)
             request_context = session.post(
                 request_url,
-                data=aiohttp.BytesPayload(request_body, content_type="application/json"),
+                data=aiohttp.BytesPayload(
+                    owner_forward_body(payload.model_dump_for_forwarding()),
+                    content_type="application/json",
+                ),
                 headers=request_headers,
                 skip_auto_headers=_OWNER_FORWARD_SKIP_AUTO_HEADERS,
             )
