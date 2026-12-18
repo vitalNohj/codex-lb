@@ -1716,11 +1716,16 @@ def test_owner_forward_body_is_compact_utf8_json() -> None:
 
 
 def test_owner_forward_body_keeps_lone_surrogates_as_ascii_escapes() -> None:
-    payload_dump: JsonObject = {"model": "gpt-5.4", "input": "broken \ud800 surrogate"}
+    payload_dump: JsonObject = {
+        "model": "gpt-5.4",
+        "input": ["日本語", "A" * (2 * 1024 * 1024), "broken \ud800 surrogate"],
+    }
 
     body = owner_forward_body(payload_dump)
 
     assert b"\\ud800" in body
+    # Only the surrogate is escaped; the rest of the body stays compact UTF-8.
+    assert "日本語".encode() in body
     assert json.loads(body) == payload_dump
 
 

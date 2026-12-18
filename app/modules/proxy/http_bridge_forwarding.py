@@ -47,6 +47,11 @@ _OWNER_FORWARD_SKIP_AUTO_HEADERS = frozenset({aiohttp.hdrs.ACCEPT, aiohttp.hdrs.
 _LEGACY_SIGNATURE_DELIMITER = "|"
 _OWNER_FORWARD_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
 _OWNER_FORWARD_ENCODE_SLICE_CHARS = 1024 * 1024
+# A lone surrogate (from a client's JSON ``\ud800`` escape) has no UTF-8 form.
+# It can only occur inside a JSON string token, where ``backslashreplace``
+# writes it as the same ``\ud800`` escape, so the owner parses the same string
+# without a second full-body encoding pass.
+_OWNER_FORWARD_ENCODE_ERRORS = "backslashreplace"
 
 HTTP_BRIDGE_INTERNAL_FORWARD_PATH = "/internal/bridge/responses"
 HTTP_BRIDGE_FORWARDED_HEADER = "x-codex-bridge-forwarded"
@@ -306,23 +311,19 @@ def owner_forward_body(payload_dump: JsonObject) -> bytearray:
     ASCII image string stays one byte per character. Each token is appended
     to one ``bytearray`` as it is produced, so no per-token ``bytes`` objects
     stay alive, and the buffer is posted as is, without a final copy.
-    Peak extra memory is therefore about the body size plus one token.
+    Peak extra memory is therefore about the body size plus one token,
+    lone surrogates included.
     """
 
     body = bytearray()
-    try:
-        for chunk in _OWNER_FORWARD_JSON_ENCODER.iterencode(payload_dump):
-            if len(chunk) <= _OWNER_FORWARD_ENCODE_SLICE_CHARS:
-                body += chunk.encode("utf-8")
-                continue
-            # Slice a large token (an inline image) so its encoded copy never
-            # exists whole next to the token and the growing body.
-            for start in range(0, len(chunk), _OWNER_FORWARD_ENCODE_SLICE_CHARS):
-                body += chunk[start : start + _OWNER_FORWARD_ENCODE_SLICE_CHARS].encode("utf-8")
-    except UnicodeEncodeError:
-        # A lone surrogate from a JSON ``\ud800`` escape has no UTF-8 form;
-        # keep it as an ASCII escape so the owner parses the same string.
-        return bytearray(json.dumps(payload_dump, ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+    for chunk in _OWNER_FORWARD_JSON_ENCODER.iterencode(payload_dump):
+        # Slice a large token (an inline image) so its encoded copy never
+        # exists whole next to the token and the growing body.
+        for start in range(0, len(chunk), _OWNER_FORWARD_ENCODE_SLICE_CHARS):
+            body += chunk[start : start + _OWNER_FORWARD_ENCODE_SLICE_CHARS].encode(
+                "utf-8",
+                _OWNER_FORWARD_ENCODE_ERRORS,
+            )
     return body
 
 
