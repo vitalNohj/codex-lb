@@ -39,7 +39,7 @@ async def test_refresh_persists_and_offline_restart_restores(setup, monkeypatch)
     )
     first = module.MetadataRefreshScheduler()
     await first._refresh()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     assert json.loads((setup / "pricing-cache.json").read_text())["models"]["gpt-test"]["input_per_1m"] == 3
     monkeypatch.setattr(catalog, "_prices", None)
     monkeypatch.setattr(module, "fetch_catalogs", AsyncMock(side_effect=ValueError("offline")))
@@ -47,7 +47,7 @@ async def test_refresh_persists_and_offline_restart_restores(setup, monkeypatch)
     monkeypatch.setattr(second, "_run_loop", AsyncMock())
     await second.start()
     await second._refresh()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     await second.stop()
     assert second._task is None
 
@@ -141,7 +141,7 @@ async def test_follower_refreshes_prices_without_running_backfill(setup, monkeyp
     await asyncio.wait_for(finished.wait(), timeout=1)
     await scheduler.stop()
     assert refreshed.is_set()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     backfill.assert_not_awaited()
 
 
@@ -279,7 +279,7 @@ async def test_router_outage_does_not_stop_price_refresh_or_persist_local_overri
     )
     scheduler = module.MetadataRefreshScheduler()
     await scheduler._refresh()
-    assert get_pricing_for_model("gpt-6-astra")[1] == ModelPrice(1, 2)
+    assert get_pricing_for_model("gpt-6-astra")[1] == ModelPrice(1, 2, cache_write_fallback_multiplier=1.0)
     assert get_pricing_for_model("gpt-6.2-sol")[1] == DEFAULT_PRICING_MODELS["gpt-6.2-sol"]
     snapshot = json.loads((setup / "pricing-cache.json").read_text())["models"]
     assert snapshot["gpt-6-astra"]["input_per_1m"] == 1

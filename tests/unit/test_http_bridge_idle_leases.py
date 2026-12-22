@@ -232,7 +232,7 @@ async def test_reacquire_carries_turn_usage_budget_estimate() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", [None, "key-dashboard"])
-@pytest.mark.parametrize("path", ["submit", "lock_free", "threshold_only"])
+@pytest.mark.parametrize("path", ["submit", "reacquire"])
 @pytest.mark.parametrize(
     ("startup_limit", "dashboard_limit", "inflight", "admitted"),
     [(1, 0, 2, True), (8, 1, 1, False), (8, 1, 0, True)],
@@ -247,7 +247,7 @@ async def test_warm_session_reacquire_uses_dashboard_stream_limit(
     inflight: int,
     admitted: bool,
 ) -> None:
-    """Warm turns use dashboard caps even without a key or with a known threshold."""
+    """Warm turns use dashboard caps, with or without an API key."""
     startup_settings = load_balancer_module.get_settings().model_copy(
         update={"proxy_account_stream_limit": startup_limit}
     )
@@ -315,9 +315,9 @@ async def test_warm_session_reacquire_uses_dashboard_stream_limit(
                 prewarm.assert_awaited_once()
             assert session.admission_waiter_count == 0
         else:
-            kwargs = {"fair_share_threshold_pct": 0} if path == "threshold_only" else {}
+            snapshot = await service._http_bridge_reacquire_snapshot(session)
             with nullcontext() if admitted else pytest.raises(ProxyResponseError) as exc_info:
-                await service._ensure_http_bridge_session_stream_lease_locked(session, **kwargs)
+                await service._ensure_http_bridge_session_stream_lease_locked(session, snapshot=snapshot)
             assert (session.account_lease is not None) is admitted
             assert (await balancer.account_pressure_snapshot(session.account.id))[1] == inflight + int(admitted)
 

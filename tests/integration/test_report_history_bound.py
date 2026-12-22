@@ -58,14 +58,13 @@ async def test_daily_history_bound_preserves_exact_results_timezone_and_original
         )
         await session.commit()
     captured = []
-    original_source = module.report_source
+    original_stmt = module._daily_rows_stmt
 
-    def source(session, windows, *args, **kwargs):
-        if windows[0][0] != "earliest":
-            captured.append(len(windows))
-        return original_source(session, windows, *args, **kwargs)
+    def daily_rows_stmt(day_ranges, *args, **kwargs):
+        captured.append(len(day_ranges))
+        return original_stmt(day_ranges, *args, **kwargs)
 
-    monkeypatch.setattr(module, "report_source", source)
+    monkeypatch.setattr(module, "_daily_rows_stmt", daily_rows_stmt)
     monkeypatch.setattr(
         module, "_daily_speed_medians_stmt", lambda *_: pytest.fail("long-range speed guard was lifted")
     )
