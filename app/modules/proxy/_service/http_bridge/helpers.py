@@ -11,7 +11,7 @@ import math
 import sys
 import time
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from ipaddress import ip_address
@@ -162,6 +162,7 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeRetryCircuitProbeClaim,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
+    _selection_account_scope,
     _WebSocketRequestState,
 )
 from app.modules.proxy._service.support import (
@@ -225,6 +226,7 @@ from app.modules.proxy.helpers import (
     _parse_openai_error,
 )
 from app.modules.proxy.http_continuation import inferred_http_bridge_key
+from app.modules.proxy.load_balancer import CONTINUITY_OWNER_UNAVAILABLE
 from app.modules.proxy.replay_safety import (
     responses_input_items_are_self_contained_fresh_replay,
 )
@@ -5291,6 +5293,23 @@ def _http_bridge_peer_has_required_catalog(request_state: _WebSocketRequestState
     )
 
 
+def _http_bridge_cataloged_peer_ids(
+    api_key: ApiKeyData | None,
+    model: str | None,
+    service_tier: str | None,
+    excluded_account_ids: Collection[str],
+) -> frozenset[str]:
+    """Scope the catalog filter to proven peers before selection runs.
+
+    An excluded reauth owner must not force a plan-level fallback.
+    """
+    catalog_ids = published_route_account_ids(get_model_registry(), model=model, service_tier=service_tier)
+    catalog_ids = catalog_ids.difference(excluded_account_ids)
+    if not _selection_account_scope(api_key, catalog_ids):
+        raise _http_bridge_previous_response_owner_unavailable_error(pool_empty=True)
+    return catalog_ids
+
+
 class _HTTPBridgePeerCatalogChangedError(ProxyResponseError):
     def __init__(self, account_id: str) -> None:
         error = _http_bridge_previous_response_owner_unavailable_error()
@@ -5320,6 +5339,22 @@ def _http_bridge_owner_capacity_limited_error(selection: Any) -> ProxyResponseEr
         ),
         retry_after_seconds=ACCOUNT_BUSY_RETRY_SECONDS,
     )
+
+
+def _http_bridge_owner_selection_failure(selection: Any) -> ProxyResponseError:
+    """The creation error when the turn is bound to its continuity owner."""
+    if selection.inactive_owner_catalog:
+        return _HTTPBridgeInactiveOwnerCatalogError(
+            selection_failure_error(selection), pool_empty=selection.continuity_owner_pool_empty
+        )
+    if selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated"):
+        return _http_bridge_owner_capacity_limited_error(
+            selection
+        ) or _http_bridge_previous_response_owner_unavailable_error(
+            hold_expired=bool(selection.owner_hold_expired),
+            pool_empty=selection.continuity_owner_pool_empty,
+        )
+    return selection_failure_error(selection)
 
 
 def _http_bridge_reconnect_selection_failure(

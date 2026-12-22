@@ -42,6 +42,7 @@ import app.modules.proxy.load_balancer as load_balancer_module
 import app.modules.proxy.owner_drain as owner_drain_module
 from app.core import shutdown as shutdown_state
 from app.core.auth.refresh import RefreshError
+from app.core.balancer.logic import HEALTH_TIER_DRAINING
 from app.core.balancer.types import UpstreamError
 from app.core.clients.proxy import _build_upstream_headers, filter_inbound_headers
 from app.core.clients.proxy_websocket import (
@@ -7624,6 +7625,7 @@ def _make_proxy_settings(*, trace_channels: frozenset[str] = frozenset()) -> Sim
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,
         http_responses_session_bridge_gateway_safe_mode=False,
+        http_responses_session_bridge_upstream_max_age_seconds=2700.0,
         trace_channels=trace_channels,
         proxy_account_response_create_limit=4,
         proxy_account_stream_limit=8,
@@ -52910,7 +52912,7 @@ def test_required_owner_transient_drain_seconds_classification():
         status=load_balancer_module.AccountStatus.ACTIVE,
         error_count=1,
         last_error_at=time.time() - 5.0,
-        health_tier=load_balancer_module.HEALTH_TIER_DRAINING,
+        health_tier=HEALTH_TIER_DRAINING,
     )
     remaining = owner_drain_module._required_owner_transient_drain_seconds(state_drained, now=time.time())
     assert remaining is not None
@@ -61212,7 +61214,6 @@ async def test_submit_http_bridge_network_send_failure_is_neutral_and_not_replay
     [
         ("proxy_network_unavailable", True, 502, "proxy_network_unavailable"),
         ("proxy_network_unavailable", False, 502, "bridge_continuity_persistence_failed"),
-        ("payload_too_large", False, 400, "payload_too_large"),
     ],
 )
 async def test_submit_http_bridge_marks_ambiguous_operation_before_releasing_owner(

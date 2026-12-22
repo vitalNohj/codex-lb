@@ -150,6 +150,7 @@ from app.modules.proxy.selection_errors import (
     USAGE_LIMIT_REACHED,
     UnattemptedSelectorError,
     UnattemptedSelectorEvent,
+    account_busy_error,
     previous_response_owner_unavailable_error,
     previous_response_owner_unavailable_failed_event,
     selection_failure_response,
@@ -1136,6 +1137,14 @@ class _StreamingRetryMixin:
                 error_param=retryable_error.error_param,
                 synthetic=is_synthetic_transport,
             )
+            if account_busy_error(
+                code=retryable_error.code,
+                error_type=retryable_error.error_type,
+                message=retryable_error.error.get("message"),
+            ):
+                # Only the selector can prove that the pool is exhausted. The
+                # reset of one rejected account is not the pool's reset.
+                event["response"]["error"].pop("resets_at", None)
             if confirmed_native_exhaustion:
                 saved_error = retryable_error.error
                 for field in ("resets_at", "resets_in_seconds"):

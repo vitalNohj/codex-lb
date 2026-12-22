@@ -381,6 +381,7 @@ async def test_dashboard_overview_includes_claude_sidecar_synthetic_account(asyn
     )
     assert response.status_code == 200
 
+    await prepare_read_snapshot("/api/dashboard/overview")
     overview = await async_client.get("/api/dashboard/overview")
     assert overview.status_code == 200
     payload = overview.json()
@@ -462,6 +463,7 @@ async def test_dashboard_overview_sidecar_estimated_usage_does_not_change_aggreg
         )
         await session.commit()
 
+    await prepare_read_snapshot("/api/dashboard/overview")
     overview = await async_client.get("/api/dashboard/overview")
     assert overview.status_code == 200
     payload = overview.json()
@@ -1736,6 +1738,7 @@ async def test_dashboard_sync_status_matches_overview_last_sync(async_client, db
         )
 
     sync = await async_client.get("/api/dashboard/sync-status")
+    await prepare_read_snapshot("/api/dashboard/overview")
     overview = await async_client.get("/api/dashboard/overview")
 
     assert sync.status_code == 200

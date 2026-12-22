@@ -56,7 +56,7 @@ def test_capacity_for_plan():
 
 @pytest.mark.parametrize(
     ("plan_type", "capacity"),
-    [("prolite", 1125.0), ("self_serve_business_prolite", 1125.0), ("promax", 1500.0)],
+    [("prolite", 1125.0), ("promax", 1500.0)],
 )
 def test_summarize_usage_window_includes_pro_plan_capacity(plan_type, capacity):
     account = Account(

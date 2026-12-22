@@ -413,7 +413,7 @@ class TestRelayRequestShape:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-6-sol",
-            images=[(b"data", "image/png")],
+            images=["data:image/png;base64,ZGF0YQ=="],
             mask=None,
             prompt_mode="rewrite",
             reasoning_effort="high",

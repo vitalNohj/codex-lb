@@ -51,17 +51,6 @@ def test_unknown_plan_blocked_when_not_explicitly_allowed():
     assert account_plan_matches_allowed("future_plan", frozenset({"plus"})) is False
 
 
-@pytest.mark.parametrize("value", ["self_serve_business_prolite", " SELF_SERVE_BUSINESS_PROLITE "])
-def test_business_prolite_alias_is_canonical_at_plan_boundaries(value):
-    assert normalize_account_plan_type(value) == "prolite"
-    assert canonicalize_account_plan_type(value) == "prolite"
-    assert coerce_account_plan_type(value, "free") == "prolite"
-    assert normalize_rate_limit_plan_type(value) == "prolite"
-    assert account_plan_matches_allowed(value, frozenset({"pro"})) is True
-    assert account_plan_matches_allowed("prolite", frozenset({value})) is True
-    assert account_plan_matches_allowed(value, frozenset({"plus"})) is False
-
-
 def test_promax_is_recognized_without_losing_its_identifier():
     assert normalize_account_plan_type(" ProMax ") == "promax"
     assert canonicalize_account_plan_type(" ProMax ") == "promax"

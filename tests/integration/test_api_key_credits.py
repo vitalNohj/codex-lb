@@ -143,6 +143,7 @@ async def test_released_credit_reservation_charges_fast_once_and_respects_reset(
         assert all(limit.current_value == 0 for limit in limits.values())
         if reset_window:
             credits = limits[LimitType.CREDITS]
+            assert credits.reset_at is not None
             assert await repo.reset_limit(
                 credits.id, expected_reset_at=credits.reset_at, new_reset_at=credits.reset_at + timedelta(hours=5)
             )
@@ -231,6 +232,7 @@ async def test_credit_storage_ceiling_stays_exhausted_after_a_later_release(asyn
             )
         )
         limit = (await session.scalars(select(ApiKeyLimit).where(ApiKeyLimit.api_key_id == created.id))).one()
+        assert limit.max_value is not None
         limit.current_value = limit.max_value - 200_000_000
         await session.commit()
         first = await service.enforce_limits_for_request(

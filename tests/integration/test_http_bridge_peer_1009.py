@@ -33,11 +33,11 @@ from tests.integration.test_http_responses_bridge import (
     ("phase", "peer_first", "status", "code"),
     [
         ("send", True, 400, "payload_too_large"),
-        ("send", False, 502, "upstream_unavailable"),
+        ("send", False, 502, "upstream_websocket_receive_limit"),
         ("idle-retry-send", True, 400, "payload_too_large"),
         ("receive", True, 400, "payload_too_large"),
         ("receive", False, 502, "stream_incomplete"),
-        ("streaming", True, 200, "payload_too_large"),
+        ("streaming", True, 200, "stream_incomplete"),
     ],
 )
 async def test_bridge_size_close_is_terminal(async_client, app_instance, monkeypatch, phase, peer_first, status, code):
@@ -107,15 +107,19 @@ async def test_bridge_size_close_is_terminal(async_client, app_instance, monkeyp
             ]
             assert any(event["type"] == "response.output_text.delta" for event in events)
             assert events[-1]["type"] == "response.failed"
-            error = events[-1]["response"]["error"]
+            failed = events[-1]["response"]
+            assert isinstance(failed, dict)
+            error = failed["error"]
+            assert isinstance(error, dict)
         else:
             error = response.json()["error"]
         assert error["code"] == code
         assert connect.await_count == len(first_upstreams) + 1
         connection.send.assert_awaited_once()
         if peer_first:
-            assert error["type"] == "invalid_request_error"
-            assert error["param"] == "input"
+            # After output the close cannot be tied to the request's size.
+            assert error["type"] == ("server_error" if phase == "streaming" else "invalid_request_error")
+            assert error.get("param") == (None if phase == "streaming" else "input")
             penalty.assert_not_awaited()
             followup = await async_client.post("/v1/responses", json=body)
             assert followup.status_code == 200

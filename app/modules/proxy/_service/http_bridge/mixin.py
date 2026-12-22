@@ -47,7 +47,6 @@ from app.core.metrics.prometheus import (
     bridge_prompt_cache_locality_miss_total,
     bridge_soft_local_rebind_total,
 )
-from app.core.openai.model_registry import get_model_registry
 from app.core.utils.locks import fast_lock
 from app.core.utils.request_id import ensure_request_scope_id
 from app.db.models import (
@@ -59,7 +58,6 @@ from app.modules.api_keys.service import (
     ApiKeyData,
     ApiKeyRequestUsageBudget,
 )
-from app.modules.proxy._load_balancer.model_eligibility import published_route_account_ids
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
 )
@@ -90,6 +88,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_canonical_inflight_key_locked,
     _http_bridge_capacity_after_planned_closes,
     _http_bridge_capacity_wait_future_locked,
+    _http_bridge_cataloged_peer_ids,
     _http_bridge_compatible,
     _http_bridge_continuity_lost_error_envelope,
     _http_bridge_endpoint_matches_current_instance,
@@ -103,10 +102,10 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_key_strength,
     _http_bridge_locally_owned_fork_key,
     _http_bridge_models_compatible,
-    _http_bridge_owner_capacity_limited_error,
     _http_bridge_owner_check_required,
     _http_bridge_owner_instance,
     _http_bridge_owner_lookup_unavailable_error_envelope,
+    _http_bridge_owner_selection_failure,
     _http_bridge_parallel_fork_key,
     _http_bridge_peer_has_required_catalog,
     _http_bridge_previous_response_alias_key,
@@ -128,7 +127,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
     _http_bridge_turn_state_key_from,
-    _HTTPBridgeInactiveOwnerCatalogError,
     _log_http_bridge_event,
     _log_http_bridge_startup_wait_timeout,
     _mark_http_bridge_inflight_creation_owner,
@@ -198,7 +196,6 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
-    _selection_account_scope,
     _sleep_for_account_selection_recovery,
     _WebSocketRequestState,
     _WebSocketUpstreamControl,
@@ -1748,12 +1745,9 @@ class _HTTPBridgeMixin(
                 selected_account_lease = None
                 excluded_account_ids.add(account.id)
                 return None
+            remaining = self._remaining_budget_seconds(deadline)
             return await _open_http_bridge_upstream_with_budget(
-                self,
-                account,
-                connect_headers,
-                request_state=request_state,
-                timeout_seconds=self._remaining_budget_seconds(deadline),
+                self, account, connect_headers, request_state=request_state, timeout_seconds=remaining
             )
 
         while True:
@@ -1781,15 +1775,9 @@ class _HTTPBridgeMixin(
                 **({"avoid_long_primary_exhaustion": True} if key.affinity_kind == _SHORT_WINDOW_QUOTA_FORK else {}),
             }
             if require_cataloged_peer:
-                # Scope the catalog filter to proven peers before it runs. An
-                # excluded reauth owner must not force a plan-level fallback.
-                catalog_ids = published_route_account_ids(
-                    get_model_registry(), model=request_model, service_tier=request_service_tier
+                select_kwargs["routing_account_ids"] = _http_bridge_cataloged_peer_ids(
+                    api_key, request_model, request_service_tier, excluded_account_ids
                 )
-                catalog_ids -= excluded_account_ids
-                if not _selection_account_scope(api_key, catalog_ids):
-                    raise _http_bridge_previous_response_owner_unavailable_error(pool_empty=True)
-                select_kwargs["routing_account_ids"] = catalog_ids
             selection = await self._select_account_with_budget_for_stream(deadline, **select_kwargs)
             selected_account_lease = selection.lease
             account = selection.account
@@ -1808,17 +1796,7 @@ class _HTTPBridgeMixin(
                     and preferred_account_id is not None
                     and preferred_account_is_continuity_owner
                 ):
-                    if selection.inactive_owner_catalog:
-                        raise _HTTPBridgeInactiveOwnerCatalogError(
-                            selection_failure_error(selection), pool_empty=selection.continuity_owner_pool_empty
-                        )
-                    if selection.error_code in (CONTINUITY_OWNER_UNAVAILABLE, "hard_affinity_saturated"):
-                        raise _http_bridge_owner_capacity_limited_error(
-                            selection
-                        ) or _http_bridge_previous_response_owner_unavailable_error(
-                            hold_expired=bool(selection.owner_hold_expired),
-                            pool_empty=selection.continuity_owner_pool_empty,
-                        )
+                    raise _http_bridge_owner_selection_failure(selection)
                 raise selection_failure_error(selection)
             if require_preferred_account and preferred_account_id is not None and account.id != preferred_account_id:
                 await self._load_balancer.release_account_lease(selected_account_lease)
@@ -2273,11 +2251,7 @@ class _HTTPBridgeMixin(
                 bound_account = required_preferred_account_id is not None or hard_close_account_bound
                 if selection.error_code in {USAGE_LIMIT_REACHED, CONTINUITY_OWNER_UNAVAILABLE} and bound_account:
                     await fail_owner_unavailable_after_probe()
-                    raise _http_bridge_owner_capacity_limited_error(
-                        selection
-                    ) or _http_bridge_previous_response_owner_unavailable_error(
-                        hold_expired=bool(selection.owner_hold_expired)
-                    )
+                    raise _http_bridge_reconnect_selection_failure(selection, session.account.id)
                 if selection.error_code == USAGE_LIMIT_REACHED:
                     record_selected_account_takeover(None)
                     complete_failed_handoff()

@@ -395,6 +395,7 @@ async def test_backend_file_metadata_respects_credit_limit_without_pricing(async
             )
         )
         limit = (await session.scalars(select(ApiKeyLimit).where(ApiKeyLimit.api_key_id == key.id))).one()
+        assert limit.max_value is not None
         expected_credits = limit.max_value if exhausted else 0
         limit.current_value = expected_credits
         await session.commit()

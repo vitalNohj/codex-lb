@@ -764,6 +764,22 @@ class _HTTPBridgeLiveEventQueue(_HTTPBridgeEventQueue):
         self._wake_putters()
 
 
+def _rearm_http_bridge_event_queue(request_state: _WebSocketRequestState, *, scheduler: Scheduler) -> None:
+    """Give a request that was never sent a new queue for its next session.
+
+    Submit cleanup revokes and discards the queue of an enqueued request, so a
+    later session could not deliver any event to the waiting client.
+    """
+    revoked = asyncio.Event()
+    request_state.event_queue = _HTTPBridgeLiveEventQueue(
+        maxsize=0,
+        max_bytes=_HTTP_BRIDGE_LIVE_EVENT_QUEUE_REQUEST_BYTES,
+        revoked=revoked,
+        scheduler=scheduler,
+    )
+    request_state.event_queue_revoked = revoked
+
+
 @dataclass(frozen=True, slots=True)
 class _HTTPBridgeReacquireSnapshot:
     concurrency_caps: AccountConcurrencyCaps

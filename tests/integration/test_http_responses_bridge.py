@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import AsyncGenerator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11559,10 +11560,11 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
     failed = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
     if key_scope_case:
         assert failed.status_code == 429
-        assert failed.json()["error"]["code"] == "usage_limit_reached"
+        assert failed.json()["error"]["code"] == "account_busy"
     else:
-        assert failed.status_code == 502
-        assert failed.json()["error"]["code"] == "stream_incomplete"
+        # The failed replay keeps the status and code of its own selection error.
+        assert failed.status_code == 503
+        assert failed.json()["error"]["code"] == "no_accounts"
     async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS):
         limited = await _get_account(owner_id)
         while limited.status != AccountStatus.RATE_LIMITED:
@@ -11594,7 +11596,8 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
             for session in owner_sessions:
                 await service._close_http_bridge_session(session)
         delta_only = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
-        assert delta_only.status_code == 502
+        # A rate-limited owner is busy, not lost: the error is retryable.
+        assert delta_only.status_code == 503
         assert delta_only.json()["error"]["code"] == "previous_response_owner_unavailable"
         assert "forking the conversation" not in delta_only.json()["error"]["message"]
         assert replacement_upstream.sent_text == []
@@ -11672,7 +11675,8 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
         }
         for case, protected_history in protected_histories.items():
             refused = await async_client.post(path, headers=headers, json={**resend_body, "input": protected_history})
-            assert refused.status_code == 502, case
+            # The limited owner is busy, so the refusal is retryable.
+            assert refused.status_code == 503, case
             error = refused.json()["error"]
             assert error["code"] == "previous_response_owner_unavailable", case
             if case in {"namespace", "nonportable-metadata", "owner-bound-agent-message", "missing-plaintext"}:
@@ -11712,7 +11716,7 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
 
             for _ in range(2):
                 refused = await async_client.post(path, headers=headers, json=anchored_owner_bound_resend)
-                assert refused.status_code == 502, refused.text
+                assert refused.status_code == 503, refused.text
                 error = refused.json()["error"]
                 assert error["code"] == "previous_response_owner_unavailable"
                 assert "Wait for the owner to become available" in error["message"]
@@ -11728,7 +11732,7 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
             headers={key: value for key, value in headers.items() if key != "x-codex-turn-state"},
             json={**resend_body, "model": "gpt-5.2", "input": protected_histories["owner-bound-agent-message"]},
         )
-        assert changed_model.status_code == 502, changed_model.text
+        assert changed_model.status_code == 503, changed_model.text
         assert "event=model_transition_isolated" in caplog.text
         error = changed_model.json()["error"]
         assert error["code"] == "previous_response_owner_unavailable"
@@ -25495,6 +25499,9 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
     fake_service = SimpleNamespace(
         _durable_bridge=SimpleNamespace(get_operation=get_operation),
         _retry_http_bridge_precreated_request_admitted=admitted,
+    )
+    fake_service._attempt_http_bridge_precreated_request_replay = partial(
+        type(service)._attempt_http_bridge_precreated_request_replay, fake_service
     )
     retried = await type(service)._retry_http_bridge_precreated_request(
         fake_service, cast(Any, session), zero_event_replay=path == "reader", restart_reader=path == "idle"

@@ -277,7 +277,7 @@ async def test_lifespan_persists_heartbeats_while_real_maintenance_wiring_is_blo
     )
     monkeypatch.setattr(
         "app.modules.proxy.account_cache.get_routing_availability_cache",
-        lambda: SimpleNamespace(refresh_from_db=AsyncMock()),
+        lambda: SimpleNamespace(refresh_from_db=AsyncMock(), refresh_short_window_quota_from_db=AsyncMock()),
     )
 
     test_app = main.create_app()

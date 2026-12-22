@@ -58,6 +58,15 @@ from tests.unit._proxy_test_helpers import WindowsOSError
 
 pytestmark = pytest.mark.integration
 
+# A single account's usage rejection must not read as an exhausted pool.
+_ACCOUNT_BUSY_BODY = {
+    "error": {
+        "code": "account_busy",
+        "message": "Upstream account is busy. Retry in a few seconds.",
+        "type": "rate_limit_error",
+    }
+}
+
 
 @pytest.fixture(autouse=True)
 async def _force_usage_weighted_routing(async_client) -> None:
@@ -1195,7 +1204,7 @@ async def test_context_envelope_429_preserves_replay_boundary(async_client, monk
         lines = [line async for line in response.aiter_lines() if line]
     if retained_encrypted_state:
         assert set(seen_accounts) == {"acc_context_a"}
-        assert json.loads("".join(lines))["error"]["code"] == "usage_limit_reached"
+        assert json.loads("".join(lines)) == _ACCOUNT_BUSY_BODY
         return
     events = _extract_events(lines)
     completed = [event for event in events if event.get("type") == "response.completed"]
@@ -1663,9 +1672,9 @@ async def test_native_codex_stream_message_only_usage_limit_429_still_carries_re
     ) as resp:
         body = json.loads(await resp.aread())
         assert resp.status_code == 429
-        assert resp.headers["Retry-After"] == "5"
+        assert resp.headers["Retry-After"] == "3"
 
-    assert body == {"error": {"message": "The usage limit has been reached"}}
+    assert body == _ACCOUNT_BUSY_BODY
     # Out of quota: waiting on the same account cannot succeed, so no backoff.
     assert seen_account_ids == ["acc_stream_usage_msg"]
     assert slept == []
@@ -1678,7 +1687,7 @@ async def test_native_codex_stream_unbound_single_account_message_only_usage_lim
     async_client, monkeypatch, caplog
 ):
     """Unbound request on a single-account pool: message-only usage-limit 429 enters
-    ``failover_next``, exhausts selection, and still preserves ``Retry-After: 5``."""
+    ``failover_next``, exhausts selection, and still preserves ``Retry-After: 3``."""
     await _import_account(async_client, "acc_stream_usage_msg_unbound", "streamusagemsgunbound@example.com")
     seen_account_ids: list[str | None] = []
     slept = _record_burst_backoff_sleeps(monkeypatch)
@@ -1701,9 +1710,9 @@ async def test_native_codex_stream_unbound_single_account_message_only_usage_lim
     ) as resp:
         body = json.loads(await resp.aread())
         assert resp.status_code == 429
-        assert resp.headers["Retry-After"] == "5"
+        assert resp.headers["Retry-After"] == "3"
 
-    assert body == {"error": {"message": "The usage limit has been reached"}}
+    assert body == _ACCOUNT_BUSY_BODY
     assert seen_account_ids == ["acc_stream_usage_msg_unbound"]
     assert slept == []
     assert "failure_class=rate_limit action=failover_next" in caplog.text
@@ -1714,7 +1723,7 @@ async def test_native_codex_stream_post_refresh_unbound_single_account_usage_lim
     async_client, monkeypatch, caplog
 ):
     """Post-refresh failover on an unbound single-account pool must also preserve
-    ``Retry-After: 5`` on a message-only usage-limit 429."""
+    ``Retry-After: 3`` on a message-only usage-limit 429."""
     await _import_account(async_client, "acc_stream_pr_usage_msg", "streamprusage@example.com")
     seen_account_ids: list[str | None] = []
     caplog.set_level("INFO", logger="app.modules.proxy.service")
@@ -1743,9 +1752,9 @@ async def test_native_codex_stream_post_refresh_unbound_single_account_usage_lim
     ) as resp:
         body = json.loads(await resp.aread())
         assert resp.status_code == 429
-        assert resp.headers["Retry-After"] == "5"
+        assert resp.headers["Retry-After"] == "3"
 
-    assert body == {"error": {"message": "The usage limit has been reached"}}
+    assert body == _ACCOUNT_BUSY_BODY
     assert len(seen_account_ids) == 2
     assert "phase=post_refresh failure_class=rate_limit action=failover_next" in caplog.text
 
@@ -1937,7 +1946,7 @@ async def test_stream_previsible_429_does_not_replay_unanchored_delta_owner_stat
     response = await async_client.post("/backend-api/codex/responses", json=payload)
 
     assert response.status_code == 429
-    assert response.json().get("error", {}).get("code") == "usage_limit_reached"
+    assert response.json() == _ACCOUNT_BUSY_BODY
     assert seen_account_ids == ["acc_delta_429_a"]
 
 
@@ -2089,7 +2098,7 @@ async def test_stream_previsible_429_does_not_replay_malformed_scheduled_heartbe
     response = await async_client.post("/backend-api/codex/responses", json=payload)
 
     assert response.status_code == 429
-    assert response.json().get("error", {}).get("code") == "usage_limit_reached"
+    assert response.json() == _ACCOUNT_BUSY_BODY
     assert seen_account_ids == ["acc_bad_heartbeat_429_a"]
 
 
@@ -4496,7 +4505,8 @@ async def test_stream_usage_limit_requests_immediate_refresh_so_pool_reports_exh
         assert await latest_primary_row() is None
         first = await async_client.post("/backend-api/codex/responses", json=payload)
         assert first.status_code == 429
-        assert first.json()["error"]["code"] == "usage_limit_reached"
+        # One rejected account does not prove that the pool is exhausted yet.
+        assert first.json() == _ACCOUNT_BUSY_BODY
         await asyncio.wait_for(fetch_started.wait(), timeout=5)
         assert fetched == [raw_account_id]
         assert await latest_primary_row() is None

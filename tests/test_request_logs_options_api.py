@@ -605,7 +605,10 @@ async def test_request_logs_options_unfiltered_probes_walk_facet_indexes_sqlite(
             searches = [str(row[3]) for row in plan if "request_logs" in str(row[3])]
             assert searches
             for detail in searches:
-                assert "deleted_at=?" not in detail, (facet, detail)
+                # A seek by value may also use deleted_at; a seek by
+                # deleted_at alone reads every live row.
+                if "(model_source_id=? AND deleted_at=?)" not in detail:
+                    assert "deleted_at=?" not in detail, (facet, detail)
                 # The status facet and its error_code pair probe legitimately
                 # seek the (status, error_code) index by status.
                 if facet not in {"status", "error_code"}:

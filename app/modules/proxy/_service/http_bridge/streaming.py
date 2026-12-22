@@ -166,6 +166,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_session_key_has_unretained_poison,
     _http_bridge_session_key_quarantined,
 )
+from app.modules.proxy._service.http_bridge.request_submit import _rearm_http_bridge_event_queue
 from app.modules.proxy._service.http_bridge.retry_circuit import (
     _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
     _http_bridge_retry_circuit_suppression_message,
@@ -4902,6 +4903,7 @@ class _HTTPBridgeStreamingMixin:
                             model=effective_payload.model,
                             detail="reason=peer_catalog_changed_before_dispatch",
                         )
+                        _rearm_http_bridge_event_queue(request_state, scheduler=scheduler)
                         session_events = stream_selected_session()
                         continue
                     if request_state.forbid_request_replay:
