@@ -194,9 +194,11 @@ def test_get_pricing_for_model_gpt_6_sol_luna_lookalikes_are_unpriced(requested_
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-astra", "gpt-6.2-sol"])
-@pytest.mark.parametrize("suffix", ["2026-11-21", "snapshot"])
-def test_get_pricing_for_model_gpt_6_2_aliases(model: str, suffix: str) -> None:
-    assert get_pricing_for_model(f"{model}-{suffix}", DEFAULT_PRICING_MODELS) == (model, DEFAULT_PRICING_MODELS[model])
+def test_get_pricing_for_model_gpt_6_2_aliases(model: str) -> None:
+    dated = get_pricing_for_model(f"{model}-2026-11-21", DEFAULT_PRICING_MODELS)
+    assert dated == (model, DEFAULT_PRICING_MODELS[model])
+    # Only the suffixes in the local catalog are priced; any other name is a different model.
+    assert get_pricing_for_model(f"{model}-snapshot", DEFAULT_PRICING_MODELS) is None
 
 
 def test_get_pricing_for_model_gpt_5_4_mini_alias():

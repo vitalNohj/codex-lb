@@ -34,11 +34,15 @@ def upgrade() -> None:
     if _has_credit_tier(connection):
         # Bootstrap/rewound-ledger replay already has the current storage units.
         return
+    # Releases without credit accrual reserve 0 credits for every request on a
+    # key with a credits limit. Zero is the same in both units, so a request cut
+    # off by the restart must not stop the new version from starting.
     pending_credit_reservation = connection.execute(
         text(
             "SELECT 1 FROM api_key_usage_reservations AS reservation "
             "JOIN api_key_usage_reservation_items AS item ON item.reservation_id = reservation.id "
-            "WHERE reservation.status IN ('reserved', 'settling') AND item.limit_type = 'credits' LIMIT 1"
+            "WHERE reservation.status IN ('reserved', 'settling') AND item.limit_type = 'credits' "
+            "AND (item.reserved_delta <> 0 OR COALESCE(item.actual_delta, 0) <> 0) LIMIT 1"
         )
     ).first()
     if pending_credit_reservation:

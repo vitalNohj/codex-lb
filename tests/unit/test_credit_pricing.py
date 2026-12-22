@@ -147,3 +147,56 @@ def test_credit_migration_requires_pending_legacy_reservations_to_drain(_credit_
     migration.upgrade()
     assert connection.execute(text("SELECT max_value FROM api_key_limits")).scalar_one() == 60 * CREDIT_SCALE
     assert migration._has_credit_tier(connection)
+
+
+@pytest.mark.parametrize("actual_delta", [None, 0])
+@pytest.mark.parametrize("status", ["reserved", "settling"])
+def test_credit_migration_accepts_pending_zero_credit_reservations(
+    _credit_migration_context, status, actual_delta
+) -> None:
+    migration, connection = _credit_migration_context
+    connection.execute(text("INSERT INTO api_key_limits VALUES ('credits', 60, 2), ('total_tokens', 100, 7)"))
+    connection.execute(text("INSERT INTO api_key_usage_reservations VALUES ('pending', :status)"), {"status": status})
+    connection.execute(
+        text(
+            "INSERT INTO api_key_usage_reservation_items VALUES "
+            "('credits', 0, :actual, 'pending'), ('total_tokens', 5, NULL, 'pending')"
+        ),
+        {"actual": actual_delta},
+    )
+    migration.upgrade()
+    assert connection.execute(text("SELECT max_value, current_value FROM api_key_limits")).all() == [
+        (60 * CREDIT_SCALE, 2 * CREDIT_SCALE),
+        (100, 7),
+    ]
+    assert connection.execute(
+        text("SELECT reserved_delta, actual_delta FROM api_key_usage_reservation_items")
+    ).all() == [(0, actual_delta), (5, None)]
+    assert connection.execute(text("SELECT status, credit_service_tier FROM api_key_usage_reservations")).one() == (
+        status,
+        None,
+    )
+
+
+@pytest.mark.parametrize(("reserved_delta", "actual_delta"), [(1, None), (1, 0), (0, 1)])
+@pytest.mark.parametrize("status", ["reserved", "settling"])
+def test_credit_migration_refuses_any_pending_nonzero_credit_value(
+    _credit_migration_context, status, reserved_delta, actual_delta
+) -> None:
+    migration, connection = _credit_migration_context
+    connection.execute(text("INSERT INTO api_key_limits VALUES ('credits', 60, 2)"))
+    connection.execute(
+        text("INSERT INTO api_key_usage_reservations VALUES ('zero', :status), ('charged', :status)"),
+        {"status": status},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO api_key_usage_reservation_items VALUES "
+            "('credits', 0, NULL, 'zero'), ('credits', :reserved, :actual, 'charged')"
+        ),
+        {"reserved": reserved_delta, "actual": actual_delta},
+    )
+    with pytest.raises(RuntimeError, match="pending API-key credit reservations"):
+        migration.upgrade()
+    assert connection.execute(text("SELECT max_value FROM api_key_limits")).scalar_one() == 60
+    assert not migration._has_credit_tier(connection)
