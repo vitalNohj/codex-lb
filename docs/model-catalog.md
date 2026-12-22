@@ -95,6 +95,6 @@ Codex catalog's declared ceiling replaces its smaller client default and can
 lower a local ceiling.
 Newly available exact-id upstream metadata also fills formerly unknown
 capabilities (for example Claude Opus 5), using the existing output-bound rules.
-The active settlement snapshot wins over the local fallback prices. GPT-5.6 Sol
-is 5/30 input/output in the snapshot; its local fallback still holds the earlier
-4/20 and applies only when the snapshot has no price for the model.
+The active settlement snapshot wins over the local fallback prices, which apply
+only when the snapshot has no price for the model. GPT-5.6 Sol is 5/30
+input/output in both.
