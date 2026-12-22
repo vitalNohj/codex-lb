@@ -1439,6 +1439,38 @@ def test_configuration_update_log_value_keeps_wire_safe_mapping(update_effort: s
     assert client_reasoning_effort_for_log(request) == expected_log_effort
 
 
+@pytest.mark.parametrize(
+    ("enforced_effort", "update_effort", "allowed"),
+    [
+        ("ultra", "max", True),
+        ("max", "ultra", True),
+        ("persistent", "disabled", True),
+        ("ultra", "high", False),
+        ("max", "xhigh", False),
+    ],
+)
+def test_enforced_effort_accepts_updates_with_the_same_wire_effort(
+    enforced_effort: str, update_effort: str, allowed: bool
+) -> None:
+    request = _responses_request_with_input([_configuration_update_item(update_effort)])
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-wire-effort",
+            enforced_model=None,
+            enforced_reasoning_effort=enforced_effort,
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    if allowed:
+        apply_api_key_enforcement(request, api_key)
+        return
+    with pytest.raises(ProxyReasoningEffortNotAllowed, match=update_effort):
+        apply_api_key_enforcement(request, api_key)
+
+
 def test_reasoning_effort_allowlist_rejects_disallowed_configuration_update() -> None:
     request = _responses_request_with_input(
         [

@@ -784,7 +784,7 @@ def apply_api_key_enforcement(
             (
                 effort
                 for effort in update_efforts
-                if effort != enforced_effort and _REASONING_EFFORT_CLIENT_ALIASES.get(effort, effort) != enforced_effort
+                if resolve_wire_reasoning_effort(effort) != resolve_wire_reasoning_effort(enforced_effort)
             ),
             None,
         )
