@@ -52,6 +52,7 @@ const UNRESOLVED_PRICE_STATUSES = new Set(["unresolved", "ambiguous"]);
 
 const STATUS_CLASS_MAP: Record<string, string> = {
   ok: "bg-emerald-500/15 text-emerald-700 border-emerald-500/20 hover:bg-emerald-500/20 dark:text-emerald-400",
+  cancelled: "bg-sky-500/15 text-sky-700 border-sky-500/20 hover:bg-sky-500/20 dark:text-sky-400",
   rate_limit: "bg-orange-500/15 text-orange-700 border-orange-500/20 hover:bg-orange-500/20 dark:text-orange-400",
   quota: "bg-red-500/15 text-red-700 border-red-500/20 hover:bg-red-500/20 dark:text-red-400",
   error: "bg-zinc-500/15 text-zinc-700 border-zinc-500/20 hover:bg-zinc-500/20 dark:text-zinc-400",
@@ -201,6 +202,8 @@ function requestKindDisplay(kind: RequestLog["requestKind"], t: ReturnType<typeo
 export type RecentRequestsTableProps = {
   requests: RequestLog[];
   accounts: AccountSummary[];
+  /** Upstream filter labels keyed by model-source ID, used for row badges. */
+  modelSourceLabels?: ReadonlyMap<string, string>;
   total: number;
   limit: number;
   offset: number;
@@ -416,6 +419,7 @@ const EXPANDED_COLUMNS: RequestColumn[] = [
 export function RecentRequestsTable({
   requests,
   accounts,
+  modelSourceLabels,
   total,
   limit,
   offset,
@@ -535,6 +539,19 @@ export function RecentRequestsTable({
                         {accountLabel}
                       </span>
                     )}
+                    {request.modelSourceId ? (
+                      <div className="mt-1">
+                        <Badge
+                          variant="outline"
+                          className="max-w-full text-[10px] font-normal"
+                          title={request.modelSourceId}
+                        >
+                          <span className="truncate">
+                            {modelSourceLabels?.get(request.modelSourceId) ?? t("dashboard.requests.modelSourceBadge")}
+                          </span>
+                        </Badge>
+                      </div>
+                    ) : null}
                     {viewMode === "simplified" && planType ? (
                       <Badge
                         variant="outline"
@@ -724,6 +741,14 @@ export function RecentRequestsTable({
                 copyLabel={t("dashboard.requestDetails.copyRequestId")}
                 compactCopy
               />
+              <RequestDetailField
+                label={t("dashboard.requestDetails.accountId", { defaultValue: "Account ID" })}
+                value={selectedRequest?.accountId ?? "—"}
+                mono
+                copyValue={selectedRequest?.accountId ?? undefined}
+                copyLabel={t("dashboard.requestDetails.copyAccountId", { defaultValue: "Copy account ID" })}
+                compactCopy
+              />
               <div className="grid gap-3 sm:grid-cols-3">
                 <RequestDetailField label={t("dashboard.requests.columns.status")} value={selectedRequest ? t(`dashboard.requestStatus.${selectedRequest.status}`, { defaultValue: REQUEST_STATUS_LABELS[selectedRequest.status] ?? selectedRequest.status }) : "—"} />
                 <RequestDetailField
@@ -767,6 +792,12 @@ export function RecentRequestsTable({
                 <RequestDetailField label={t("dashboard.requests.columns.time")} value={selectedRequest ? formatDateTimeInline(selectedRequest.requestedAt) : "—"} />
                 <RequestDetailField label={t("dashboard.requestDetails.errorCode")} value={selectedRequestError.errorCode ?? "—"} mono />
               </div>
+              {selectedRequest?.modelSourceId ? (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <RequestDetailField label={t("dashboard.requestDetails.modelSource")} value={selectedRequest.modelSourceId} mono />
+                  <RequestDetailField label={t("dashboard.requestDetails.modelSourceKind")} value={selectedRequest.modelSourceKind ?? "—"} mono />
+                </div>
+              ) : null}
               {selectedRequest?.upstreamProxyRouteMode ||
               selectedRequest?.upstreamProxyPoolId ||
               selectedRequest?.upstreamProxyEndpointId ||
@@ -856,6 +887,41 @@ export function RecentRequestsTable({
                 </div>
               ) : null}
             </div>
+
+            {canReadConversations ? (
+              <div className="space-y-3 rounded-md border bg-muted/30 p-4">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-medium">
+                    {t("dashboard.requestDetails.historicalRouting", { defaultValue: "Historical routing" })}
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {t("dashboard.requestDetails.historicalRoutingDescription", {
+                      defaultValue: "Routing recorded for this request. Current session ownership may differ.",
+                    })}
+                  </p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKeySource", { defaultValue: "Sticky key source" })}
+                    value={selectedRequest?.stickyKeySource ?? "—"}
+                    mono
+                  />
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKind", { defaultValue: "Sticky kind" })}
+                    value={selectedRequest?.stickyKind ?? "—"}
+                    mono
+                  />
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKeyHash", { defaultValue: "Sticky key hash" })}
+                    value={selectedRequest?.stickyKeyHash ?? "—"}
+                    mono
+                    copyValue={selectedRequest?.stickyKeyHash ?? undefined}
+                    copyLabel={t("dashboard.requestDetails.copyStickyKeyHash", { defaultValue: "Copy sticky key hash" })}
+                    compactCopy
+                  />
+                </div>
+              </div>
+            ) : null}
 
             {canReadConversations ? (
               <RequestArchivePanel

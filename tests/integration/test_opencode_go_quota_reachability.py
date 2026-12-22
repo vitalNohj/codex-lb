@@ -25,6 +25,7 @@ import pytest_asyncio
 
 from app.core.config.settings import get_settings
 from tests.fixtures.opencode_go_upstream import FakeOpenCodeGoUpstream
+from tests.integration.route_inventory import iter_routes
 
 pytestmark = pytest.mark.integration
 
@@ -86,7 +87,7 @@ async def go_upstream(monkeypatch):
 
 def _registered_paths(client) -> list[str]:
     app = client._transport.app  # noqa: SLF001 - the app under test, by design
-    return [getattr(route, "path", "") for route in app.routes]
+    return [route.path or "" for route in iter_routes(app)]
 
 
 async def _save_settings(client) -> None:

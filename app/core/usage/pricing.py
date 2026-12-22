@@ -4,6 +4,7 @@ import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 from fnmatch import fnmatchcase
 from typing import Iterable, Mapping
 
@@ -118,13 +119,17 @@ def _normalize_usage(usage: UsageTokens | ResponseUsage | None) -> UsageTokens |
     if input_tokens is None or output_tokens is None:
         return None
     cached_tokens = 0.0
+    cache_write_tokens = 0.0
     if usage.input_tokens_details is not None:
         cached_tokens = _as_number(usage.input_tokens_details.cached_tokens) or 0.0
+        cache_write_tokens = _as_number(usage.input_tokens_details.cache_write_tokens) or 0.0
     cached_tokens = max(0.0, min(cached_tokens, input_tokens))
+    cache_write_tokens = max(0.0, min(cache_write_tokens, input_tokens - cached_tokens))
     return UsageTokens(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=cached_tokens,
+        cache_write_input_tokens=cache_write_tokens,
     )
 
 
@@ -221,11 +226,15 @@ def _normalize_service_tier(service_tier: str | None) -> str | None:
     return stripped or None
 
 
+def _scale_rate(rate: float, multiplier: str | float) -> float:
+    return float(Decimal(str(rate)) * Decimal(str(multiplier)))
+
+
 def _priced_tier(service_tier: str | None) -> str | None:
     tier = _normalize_service_tier(service_tier)
     if tier in {"priority", "fast"}:
         return "priority"
-    return tier if tier in {"flex", "batch"} else None
+    return tier if tier in {"flex", "batch", "ultrafast"} else None
 
 
 def effective_rates(
@@ -234,6 +243,7 @@ def effective_rates(
     *,
     service_tier: str | None,
 ) -> tuple[float, float, float]:
+    is_ultrafast = _normalize_service_tier(service_tier) == "ultrafast"
     is_long_context = (
         price.long_context_threshold_tokens is not None
         and price.long_context_threshold_tokens > 0
@@ -255,6 +265,14 @@ def effective_rates(
             if long_input is not None and long_output is not None:
                 return long_input, long_cached if long_cached is not None else long_input, long_output
 
+    if is_ultrafast and price.ultrafast_input_per_1m is not None and price.ultrafast_output_per_1m is not None:
+        ultrafast_cached = (
+            price.ultrafast_cached_input_per_1m
+            if price.ultrafast_cached_input_per_1m is not None
+            else price.ultrafast_input_per_1m
+        )
+        return price.ultrafast_input_per_1m, ultrafast_cached, price.ultrafast_output_per_1m
+
     if _uses_priority_tier(service_tier):
         if price.priority_input_per_1m is not None and price.priority_output_per_1m is not None:
             priority_cached = (
@@ -264,9 +282,9 @@ def effective_rates(
             )
             return price.priority_input_per_1m, priority_cached, price.priority_output_per_1m
         if price.priority_multiplier is not None:
-            input_rate *= price.priority_multiplier
-            cached_rate *= price.priority_multiplier
-            output_rate *= price.priority_multiplier
+            input_rate = _scale_rate(input_rate, price.priority_multiplier)
+            cached_rate = _scale_rate(cached_rate, price.priority_multiplier)
+            output_rate = _scale_rate(output_rate, price.priority_multiplier)
             return input_rate, cached_rate, output_rate
 
     if (
@@ -287,9 +305,9 @@ def effective_rates(
         cached_rate = price.flex_cached_input_per_1m if price.flex_cached_input_per_1m is not None else input_rate
         output_rate = price.flex_output_per_1m
         if is_long_context and has_standard_long_context:
-            input_rate *= 2.0
-            cached_rate *= 2.0
-            output_rate *= 1.5
+            input_rate = _scale_rate(input_rate, "2")
+            cached_rate = _scale_rate(cached_rate, "2")
+            output_rate = _scale_rate(output_rate, "1.5")
         return input_rate, cached_rate, output_rate
 
     if is_long_context and has_standard_long_context:
@@ -318,6 +336,11 @@ def effective_cache_write_rate(
         and price.long_context_threshold_tokens > 0
         and usage.input_tokens > price.long_context_threshold_tokens
     )
+    fallback_rate = input_rate * (
+        CACHE_WRITE_INPUT_RATE_MULTIPLIER
+        if price.cache_write_fallback_multiplier is None
+        else price.cache_write_fallback_multiplier
+    )
     tier = _priced_tier(service_tier)
     if tier is not None and not (
         (getattr(price, f"{tier}_input_per_1m") is not None and getattr(price, f"{tier}_output_per_1m") is not None)
@@ -333,7 +356,7 @@ def effective_cache_write_rate(
         prefix = f"{tier}_" if tier is not None else ""
         if is_long_context:
             prefix += "long_context_"
-        rate = getattr(price, prefix + "cache_write_input_12h_per_1m")
+        rate = getattr(price, prefix + "cache_write_input_12h_per_1m", None)
         if rate is None:
             raise ValueError("No published 12-hour cache-write rate for this context and service tier")
         return rate
@@ -352,7 +375,7 @@ def effective_cache_write_rate(
         else:
             rate = getattr(price, f"{tier}_cache_write_input_per_1m")
         # Do not borrow a Standard write rate for a different service tier.
-        return rate if rate is not None else input_rate * CACHE_WRITE_INPUT_RATE_MULTIPLIER
+        return rate if rate is not None else fallback_rate
 
     # CLIProxyAPI upgrades Claude writes to 1h and usage has no TTL split.
     # Preserve both published rates, using 1h when the source supplies it.
@@ -364,7 +387,7 @@ def effective_cache_write_rate(
         rate = price.cache_write_input_1h_per_1m
         if rate is None:
             rate = price.cache_write_input_per_1m
-    return rate if rate is not None else input_rate * CACHE_WRITE_INPUT_RATE_MULTIPLIER
+    return rate if rate is not None else fallback_rate
 
 
 def calculate_cost_from_usage(
@@ -379,6 +402,37 @@ def calculate_cost_from_usage(
     return breakdown.total_usd
 
 
+def _cost_components_microdollars(
+    usage: UsageTokens,
+    price: ModelPrice,
+    *,
+    service_tier: str | None,
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """Plain input, cache-read, output and cache-write cost."""
+    uncached_tokens = max(0.0, usage.input_tokens - usage.cached_input_tokens - usage.cache_write_input_tokens)
+    input_rate, cached_rate, output_rate = effective_rates(usage, price, service_tier=service_tier)
+    write_rate = effective_cache_write_rate(usage, price, service_tier=service_tier, input_rate=input_rate)
+    # USD per million tokens equals microdollars per token.
+    return (
+        Decimal(str(uncached_tokens)) * Decimal(str(input_rate)),
+        Decimal(str(usage.cached_input_tokens)) * Decimal(str(cached_rate)),
+        Decimal(str(max(0.0, usage.output_tokens))) * Decimal(str(output_rate)),
+        Decimal(str(usage.cache_write_input_tokens)) * Decimal(str(write_rate)),
+    )
+
+
+def calculate_cost_microdollars_from_usage(
+    usage: UsageTokens | ResponseUsage | None,
+    price: ModelPrice,
+    *,
+    service_tier: str | None = None,
+) -> int | None:
+    normalized = _normalize_usage(usage)
+    if normalized is None:
+        return None
+    return int(sum(_cost_components_microdollars(normalized, price, service_tier=service_tier)))
+
+
 def calculate_cost_breakdown_from_usage(
     usage: UsageTokens | ResponseUsage | None,
     price: ModelPrice,
@@ -389,22 +443,14 @@ def calculate_cost_breakdown_from_usage(
     normalized = _normalize_usage(usage)
     if not normalized:
         return None
-    write_tokens = normalized.cache_write_input_tokens
-    billable_input = max(0.0, normalized.input_tokens - normalized.cached_input_tokens - write_tokens)
-
-    input_rate, cached_rate, output_rate = effective_rates(
-        normalized,
-        price,
-        service_tier=service_tier,
+    input_cost, cached_cost, output_cost, write_cost = _cost_components_microdollars(
+        normalized, price, service_tier=service_tier
     )
-
-    input_usd = (billable_input / 1_000_000) * input_rate
-    cached_input_usd = (normalized.cached_input_tokens / 1_000_000) * cached_rate
-    output_usd = (normalized.output_tokens / 1_000_000) * output_rate
-    # Zero writes leave every pre-existing total bit-identical: no extra term is
-    # added, so persisted costs keep matching their recomputation.
-    write_rate = effective_cache_write_rate(normalized, price, service_tier=service_tier, input_rate=input_rate)
-    cache_write_input_usd = (write_tokens / 1_000_000) * write_rate if write_tokens > 0 else None
+    input_usd = float(input_cost / 1_000_000)
+    cached_input_usd = float(cached_cost / 1_000_000)
+    output_usd = float(output_cost / 1_000_000)
+    # No writes means no write line: older rows keep the same split.
+    cache_write_input_usd = float(write_cost / 1_000_000) if normalized.cache_write_input_tokens > 0 else None
 
     if precision is not None:
         input_usd = round(input_usd, precision)

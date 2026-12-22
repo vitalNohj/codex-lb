@@ -60,19 +60,26 @@ max_items = 5
 # backlog; 95 -> 96 thread_cache_identity_mode (a fleet-wide behaviour switch an
 # operator must be able to roll back without a deploy, so it needs a dashboard
 # home; the environment leg exists only so an operator locked out of the
-# dashboard can still pin the mode at boot, and it is a fallback, never a seed).
-# Fork (vitalNohj/codex-lb): 96 -> 147 adds the fork-only fields on top of
-# upstream's 96 — the sidecar integrations (Claude/CLIProxyAPI, OpenRouter,
+# dashboard can still pin the mode at boot, and it is a fallback, never a seed);
+# 96 -> 97 http_responses_session_bridge_inline_images_enabled (T4 kill
+# switch / documented rollback for the default-on bounded inline-image
+# bridge contract; see the allow-bounded-inline-images-on-bridge openspec
+# change — a routing change on the hot proxy path must be revertible
+# without a deploy, so the flag cannot be a hardcoded default);
+# 97 -> 98 account_bundle_max_bytes (bounds upload/decrypt memory amplification
+# while still permitting large portable account bundles).
+# Fork (vitalNohj/codex-lb): 98 -> 149 adds the fork-only fields on top of
+# upstream's 98 — the sidecar integrations (Claude/CLIProxyAPI, OpenRouter,
 # OrcaRouter, OpenCode Go, OmniRoute, Ollama: 48 *_SIDECAR_* fields, most of
 # which seed the dashboard settings row on first start),
 # cliproxy_xai_native_responses_enabled (rollback switch for CLIProxyAPI's
 # native xAI /v1/responses path), hourly_rollup_retention_days and
 # proxy_continuity_owner_hold_seconds (#130). Lower it when fields are removed.
-# 147 -> 148 upstream websocket max age: deployment-specific proxy lifetimes
+# 149 -> 150 upstream websocket max age: deployment-specific proxy lifetimes
 # can be shorter than the provider's 60-minute limit; rotate before either cap.
-# 148 -> 150 adds the per-key rate and concurrency capacities for subscription
+# 150 -> 152 adds the per-key rate and concurrency capacities for subscription
 # web search. They are instance-local limits, not dashboard behavior switches.
-max = 150
+max = 152
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and

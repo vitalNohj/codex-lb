@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from "react";
-import { Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { matchPath, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 
 import { AppHeader } from "@/components/layout/app-header";
 import { routePermission } from "@/components/layout/nav-items";
@@ -61,6 +61,7 @@ function RouteGuard() {
 
 function AppLayout() {
   const { hash, key: locationKey, pathname, search } = useLocation();
+  const fullscreenAccounts = matchPath("/dashboard", pathname) !== null && new URLSearchParams(search).get("accountsFullscreen") === "1";
   const logout = useAuthStore((state) => state.logout);
   const passwordRequired = useAuthStore((state) => state.passwordRequired);
   const role = useAuthStore((state) => state.role);
@@ -73,12 +74,14 @@ function AppLayout() {
 
   return (
     <div
-      className="flex min-h-screen flex-col bg-background"
+      className={cn("flex flex-col bg-background", fullscreenAccounts ? "isolate h-dvh overflow-hidden" : "min-h-screen")}
       data-time-format={timeFormat}
+      data-dashboard-shell
       style={{ paddingBottom: statusBarHeight }}
     >
       <RouteScrollRestoration />
       <AppHeader
+        className="shrink-0"
         onLogout={() => {
           void logout();
         }}
@@ -87,15 +90,15 @@ function AppLayout() {
         showLogout={(role === "admin" && passwordRequired) || (isGuest && guestPasswordRequired)}
         contentMaxWidthClass={pageMaxWidthClass}
       />
-        <main className={cn("mx-auto flex w-full flex-1 flex-col px-4 py-8 sm:px-6", pageMaxWidthClass)}>
-          <RouteErrorBoundary
-            key={pathname}
-            resetKey={`${locationKey}:${pathname}${search}${hash}`}
-          >
-            <Suspense fallback={<RouteLoading />}>
-              <Outlet />
-            </Suspense>
-          </RouteErrorBoundary>
+      <main className={cn("mx-auto flex w-full flex-1 flex-col px-4 pb-8 sm:px-6", pageMaxWidthClass, fullscreenAccounts ? "min-h-0" : "pt-8")}>
+        <RouteErrorBoundary
+          key={pathname}
+          resetKey={`${locationKey}:${pathname}${search}${hash}`}
+        >
+          <Suspense fallback={<RouteLoading />}>
+            <Outlet />
+          </Suspense>
+        </RouteErrorBoundary>
       </main>
       <StatusBar onHeightChange={setStatusBarHeight} contentMaxWidthClass={pageMaxWidthClass} />
       <TelemetryConsentDialog />

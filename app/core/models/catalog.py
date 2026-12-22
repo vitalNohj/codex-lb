@@ -8,7 +8,7 @@ are explicit inputs so a same-named subscription cannot price an external row.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING
 
 from app.core.models.local import LocalCatalog, load_local_catalog
@@ -365,6 +365,12 @@ def _price_layers() -> tuple[dict[str, ModelPrice], dict[str, dict[str, str]]]:
             raise ValueError(f"Local price for {model} needs input_per_1m and output_per_1m")
         prices[model] = ModelPrice(**values)
         provenance.setdefault(model, {}).update({f"price.{key}": "local" for key in entry.price_overrides})
+    for model, price in prices.items():
+        # The external layer holds OpenAI models only. OpenAI bills a cache write
+        # as ordinary input unless it publishes a separate write rate.
+        if price.cache_write_input_per_1m is None and (model in source or model.startswith("gpt-")):
+            prices[model] = replace(price, cache_write_fallback_multiplier=1.0)
+            provenance.setdefault(model, {})["price.cache_write_fallback_multiplier"] = "local"
     _price_cache = source, local, prices, provenance
     return prices, provenance
 

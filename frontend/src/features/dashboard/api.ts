@@ -7,6 +7,7 @@ import {
   DashboardOverviewSchema,
   DashboardProjectionsSchema,
   DashboardSyncStatusSchema,
+  RequestActivityResponseSchema,
   RequestLogFilterOptionsSchema,
   RequestLogsResponseSchema,
   type ConversationTimeframe,
@@ -17,6 +18,7 @@ import {
 const DASHBOARD_PATH = "/api/dashboard";
 const REQUEST_LOGS_PATH = "/api/request-logs";
 const CONVERSATIONS_PATH = "/api/conversations";
+const REQUEST_ACTIVITY_PATH = `${DASHBOARD_PATH}/request-activity`;
 
 export type RequestLogsListFilters = {
   limit?: number;
@@ -26,6 +28,7 @@ export type RequestLogsListFilters = {
   apiKeyIds?: string[];
   statuses?: string[];
   modelOptions?: string[];
+  upstreams?: string[];
   timeframe?: Exclude<RequestLogTimeframe, "all">;
   since?: string;
   until?: string;
@@ -39,10 +42,16 @@ export type RequestLogFacetFilters = {
   accountIds?: string[];
   apiKeyIds?: string[];
   modelOptions?: string[];
+  upstreams?: string[];
+  statuses?: string[];
 };
 
 export type DashboardOverviewParams = {
   timeframe?: OverviewTimeframe;
+};
+
+export type DashboardRequestActivityParams = {
+  timezone?: string;
 };
 
 function appendMany(params: URLSearchParams, key: string, values?: string[]): void {
@@ -59,6 +68,7 @@ function appendMany(params: URLSearchParams, key: string, values?: string[]): vo
 export function getDashboardOverview(params: DashboardOverviewParams = {}) {
   const query = new URLSearchParams();
   query.set("timeframe", params.timeframe ?? DEFAULT_OVERVIEW_TIMEFRAME);
+  query.set("timezone", Intl.DateTimeFormat().resolvedOptions().timeZone);
   return get(`${DASHBOARD_PATH}/overview?${query.toString()}`, DashboardOverviewSchema);
 }
 
@@ -68,6 +78,15 @@ export function getDashboardProjections() {
 
 export function getDashboardSyncStatus() {
   return get(`${DASHBOARD_PATH}/sync-status`, DashboardSyncStatusSchema);
+}
+
+export function getDashboardRequestActivity(params: DashboardRequestActivityParams = {}) {
+  const query = new URLSearchParams();
+  if (params.timezone) {
+    query.set("timezone", params.timezone);
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : "";
+  return get(`${REQUEST_ACTIVITY_PATH}${suffix}`, RequestActivityResponseSchema);
 }
 
 export function getRequestLogs(params: RequestLogsListFilters = {}) {
@@ -85,6 +104,7 @@ export function getRequestLogs(params: RequestLogsListFilters = {}) {
   appendMany(query, "apiKeyId", params.apiKeyIds);
   appendMany(query, "status", params.statuses);
   appendMany(query, "modelOption", params.modelOptions);
+  appendMany(query, "upstream", params.upstreams);
   if (params.conversationId) {
     query.set("conversation_id", params.conversationId);
   }
@@ -115,6 +135,8 @@ export function getRequestLogOptions(params: RequestLogFacetFilters = {}) {
   appendMany(query, "accountId", params.accountIds);
   appendMany(query, "apiKeyId", params.apiKeyIds);
   appendMany(query, "modelOption", params.modelOptions);
+  appendMany(query, "upstream", params.upstreams);
+  appendMany(query, "status", params.statuses);
   const suffix = query.size > 0 ? `?${query.toString()}` : "";
   return get(`${REQUEST_LOGS_PATH}/options${suffix}`, RequestLogFilterOptionsSchema);
 }

@@ -31,7 +31,8 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def _stub_reacquire_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep settings reads hermetic; tests can override the dashboard row."""
+    # Unkeyed reacquisition now resolves the same caps snapshot as keyed work.
+    # These lifecycle unit tests use no database; failure tests override this.
     monkeypatch.setattr(
         http_bridge_request_submit_module,
         "_service_get_settings_cache",
@@ -77,6 +78,14 @@ def _make_bridge_session(
 
 def _make_lease(lease_id: str) -> proxy_service.AccountLease:
     return proxy_service.AccountLease(lease_id=lease_id, account_id="acc-bridge", kind="stream", acquired_at=0.0)
+
+
+def _default_reacquire_snapshot() -> http_bridge_request_submit_module._HTTPBridgeReacquireSnapshot:
+    return http_bridge_request_submit_module._HTTPBridgeReacquireSnapshot(
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        fair_share_threshold_pct=0,
+        routing_tunables=RoutingTunables(),
+    )
 
 
 @pytest.mark.asyncio
@@ -152,8 +161,8 @@ async def test_next_turn_reacquires_stream_lease(monkeypatch: pytest.MonkeyPatch
     assert session.account_lease is None
     lease = _make_lease("l3")
     fake_self = SimpleNamespace(_load_balancer=SimpleNamespace(acquire_account_lease=AsyncMock(return_value=lease)))
-    # Resolve even an unkeyed session's dashboard caps before pending_lock.
-    threshold, tunables, caps = await mixin._http_bridge_reacquire_snapshot(fake_self, session)
+    # A resolved snapshot keeps even an unkeyed reacquire settings-free while
+    # holding pending_lock.
     monkeypatch.setattr(
         http_bridge_request_submit_module,
         "_service_get_settings_cache",
@@ -162,11 +171,7 @@ async def test_next_turn_reacquires_stream_lease(monkeypatch: pytest.MonkeyPatch
 
     async with session.pending_lock:
         await mixin._ensure_http_bridge_session_stream_lease_locked(
-            fake_self,
-            session,
-            fair_share_threshold_pct=threshold,
-            routing_tunables=tunables,
-            concurrency_caps=caps,
+            fake_self, session, snapshot=_default_reacquire_snapshot()
         )
 
     assert session.account_lease is lease
@@ -176,8 +181,8 @@ async def test_next_turn_reacquires_stream_lease(monkeypatch: pytest.MonkeyPatch
         estimated_tokens=0.0,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=tunables,
-        concurrency_caps=caps,
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
 
 
@@ -208,7 +213,10 @@ async def test_reacquire_carries_turn_usage_budget_estimate() -> None:
     expected_tokens = proxy_service._estimated_lease_tokens_from_request_usage_budget(budget)
     assert expected_tokens > 0.0
 
-    await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session, request_state=request_state)
+    async with session.pending_lock:
+        await mixin._ensure_http_bridge_session_stream_lease_locked(
+            fake_self, session, request_state=request_state, snapshot=_default_reacquire_snapshot()
+        )
 
     assert session.account_lease is lease
     fake_self._load_balancer.acquire_account_lease.assert_awaited_once_with(
@@ -217,8 +225,8 @@ async def test_reacquire_carries_turn_usage_budget_estimate() -> None:
         estimated_tokens=expected_tokens,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=load_balancer_module.effective_routing_tunables(),
-        concurrency_caps=load_balancer_module.effective_account_concurrency_caps(),
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
 
 
@@ -365,8 +373,10 @@ async def test_keyed_warm_session_reacquire_is_fair_share_gated_and_counted(
     fake_self = SimpleNamespace(_load_balancer=balancer)
 
     hot_session = _make_bridge_session(api_key_id="key-hot")
+    snapshot = await mixin._http_bridge_reacquire_snapshot(fake_self, hot_session)
     with pytest.raises(ProxyResponseError) as exc_info:
-        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, hot_session)
+        async with hot_session.pending_lock:
+            await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, hot_session, snapshot=snapshot)
 
     assert exc_info.value.status_code == 429
     assert exc_info.value.payload["error"]["code"] == "api_key_stream_fair_share"
@@ -379,7 +389,9 @@ async def test_keyed_warm_session_reacquire_is_fair_share_gated_and_counted(
     # A light key on the same congested pool is under the minimum guarantee:
     # its reacquire admits and is counted into the per-key map.
     light_session = _make_bridge_session(api_key_id="key-light")
-    await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, light_session)
+    snapshot = await mixin._http_bridge_reacquire_snapshot(fake_self, light_session)
+    async with light_session.pending_lock:
+        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, light_session, snapshot=snapshot)
 
     assert light_session.account_lease is not None
     assert light_session.account_lease.api_key_id == "key-light"
@@ -412,23 +424,24 @@ async def test_reacquire_with_snapshot_never_touches_settings_cache_under_lock(
     acquire_account_lease = AsyncMock(return_value=_make_lease("l-snapshot"))
     fake_self = SimpleNamespace(_load_balancer=SimpleNamespace(acquire_account_lease=acquire_account_lease))
     session = _make_bridge_session(api_key_id=api_key_id)
-    caps = AccountConcurrencyCaps(response_create_limit=4, stream_limit=0)
 
     async with session.pending_lock:
         await mixin._ensure_http_bridge_session_stream_lease_locked(
             fake_self,
             session,
-            fair_share_threshold_pct=37,
-            routing_tunables=RoutingTunables(),
-            concurrency_caps=caps,
+            snapshot=http_bridge_request_submit_module._HTTPBridgeReacquireSnapshot(
+                concurrency_caps=AccountConcurrencyCaps(response_create_limit=32, stream_limit=128),
+                fair_share_threshold_pct=37,
+                routing_tunables=RoutingTunables(),
+            ),
         )
 
     settings_get.assert_not_awaited()
     assert session.account_lease is not None
     await_args = acquire_account_lease.await_args
     assert await_args is not None
-    assert await_args.kwargs["api_key_stream_fair_share_threshold_pct"] == (37 if api_key_id is not None else 0)
-    assert await_args.kwargs["concurrency_caps"] is caps
+    assert await_args.kwargs["api_key_stream_fair_share_threshold_pct"] == 37
+    assert await_args.kwargs["concurrency_caps"].stream_limit == 128
 
 
 @pytest.mark.asyncio
@@ -524,9 +537,11 @@ async def test_submit_with_held_lease_never_reads_settings(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_key_id", [None, "key-stall"])
-async def test_submit_resolves_reacquire_settings_before_pending_lock(
+@pytest.mark.parametrize("failure_kind", ["cancel", "read-error"])
+async def test_submit_resolves_snapshot_before_pending_lock(
     monkeypatch: pytest.MonkeyPatch,
     api_key_id: str | None,
+    failure_kind: str,
 ) -> None:
     """Issue #1971 product path: a stalled settings-cache refresh must stall
     the submit BEFORE it acquires ``session.pending_lock``, so the session's
@@ -547,7 +562,7 @@ async def test_submit_resolves_reacquire_settings_before_pending_lock(
     async def stalled_get() -> SimpleNamespace:
         settings_blocked.set()
         await release_settings.wait()
-        return SimpleNamespace(proxy_api_key_fair_share_congestion_threshold_pct=50)
+        raise RuntimeError("settings unavailable")
 
     monkeypatch.setattr(
         http_bridge_request_submit_module,
@@ -585,11 +600,17 @@ async def test_submit_resolves_reacquire_settings_before_pending_lock(
             lock_acquired = True
     assert lock_acquired, "submit held pending_lock across the stalled settings refresh"
 
-    submit_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(submit_task, timeout=1)
+    if failure_kind == "cancel":
+        submit_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(submit_task, timeout=1)
+    else:
+        release_settings.set()
+        with pytest.raises(RuntimeError, match="settings unavailable"):
+            await asyncio.wait_for(submit_task, timeout=1)
     assert session.admission_waiter_count == 0
     assert session.account_lease is None
+    service._load_balancer.acquire_account_lease.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -599,7 +620,10 @@ async def test_reacquire_denial_raises_local_cap_envelope() -> None:
     fake_self = SimpleNamespace(_load_balancer=SimpleNamespace(acquire_account_lease=AsyncMock(return_value=None)))
 
     with pytest.raises(ProxyResponseError) as exc_info:
-        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session)
+        async with session.pending_lock:
+            await mixin._ensure_http_bridge_session_stream_lease_locked(
+                fake_self, session, snapshot=_default_reacquire_snapshot()
+            )
 
     assert exc_info.value.status_code == 429
     assert exc_info.value.payload["error"]["code"] == "account_stream_cap"
@@ -633,7 +657,10 @@ async def test_reacquire_racing_close_releases_fresh_lease() -> None:
     )
 
     with pytest.raises(ProxyResponseError) as exc_info:
-        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session)
+        async with session.pending_lock:
+            await mixin._ensure_http_bridge_session_stream_lease_locked(
+                fake_self, session, snapshot=_default_reacquire_snapshot()
+            )
 
     assert exc_info.value.status_code == 502
     assert exc_info.value.payload["error"]["code"] == "upstream_unavailable"
@@ -666,7 +693,10 @@ async def test_reacquire_racing_close_defers_cancellation_until_release() -> Non
     )
 
     async def reacquire() -> None:
-        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session)
+        async with session.pending_lock:
+            await mixin._ensure_http_bridge_session_stream_lease_locked(
+                fake_self, session, snapshot=_default_reacquire_snapshot()
+            )
 
     reacquire_task = asyncio.create_task(reacquire())
     await release_started.wait()
@@ -692,7 +722,7 @@ async def test_reacquire_noop_when_lease_already_held() -> None:
     fake_self = SimpleNamespace(_load_balancer=SimpleNamespace(acquire_account_lease=AsyncMock()))
 
     async with session.pending_lock:
-        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session)
+        await mixin._ensure_http_bridge_session_stream_lease_locked(fake_self, session, snapshot=None)
 
     assert session.account_lease is lease
     fake_self._load_balancer.acquire_account_lease.assert_not_awaited()
@@ -763,8 +793,8 @@ async def test_response_create_admission_failure_releases_reacquired_stream_leas
         estimated_tokens=0.0,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=load_balancer_module.effective_routing_tunables(),
-        concurrency_caps=load_balancer_module.effective_account_concurrency_caps(),
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
     prewarm.assert_awaited_once()
     release_account_lease.assert_awaited_once_with(lease)
@@ -911,8 +941,8 @@ async def test_stale_finalizer_cannot_release_lease_reacquired_for_new_turn(
         estimated_tokens=0.0,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=load_balancer_module.effective_routing_tunables(),
-        concurrency_caps=load_balancer_module.effective_account_concurrency_caps(),
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
     # The admission-failure cleanup settles the lease exactly once.
     release_account_lease.assert_awaited_once_with(lease)
@@ -978,8 +1008,8 @@ async def test_prewarm_failure_retires_closed_session_after_last_waiter(
         estimated_tokens=0.0,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=load_balancer_module.effective_routing_tunables(),
-        concurrency_caps=load_balancer_module.effective_account_concurrency_caps(),
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
     release_account_lease.assert_awaited_once_with(lease)
     assert session.admission_waiter_count == 0
@@ -1180,8 +1210,8 @@ async def test_prewarm_cancellation_cannot_interrupt_waiter_cleanup(
         estimated_tokens=0.0,
         api_key_id=None,
         api_key_stream_fair_share_threshold_pct=0,
-        routing_tunables=load_balancer_module.effective_routing_tunables(),
-        concurrency_caps=load_balancer_module.effective_account_concurrency_caps(),
+        concurrency_caps=AccountConcurrencyCaps(response_create_limit=4, stream_limit=8),
+        routing_tunables=RoutingTunables(),
     )
     release_account_lease.assert_awaited_once_with(lease)
     assert session.admission_waiter_count == 0
@@ -1451,3 +1481,201 @@ async def test_retire_without_timeout_still_waits_for_pending_lock() -> None:
     await holder
     assert await asyncio.wait_for(retire_task, timeout=1) is True
     close_bounded.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_bounded_sweep_preserves_and_retries_retained_replacement_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = _RecordingVirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    session = _make_bridge_session()
+    session.upstream_control.reconnect_requested = True
+    session.upstream_control.retire_after_drain = True
+    lease = proxy_service.AccountLease(
+        lease_id="retained-replacement-sweep",
+        account_id="replacement-account",
+        kind="stream",
+        acquired_at=100.0,
+    )
+    session.pending_account_lease_releases.append(lease)
+    service._http_bridge_detached_sessions[id(session)] = session
+    retry_started = asyncio.Event()
+    allow_retry = asyncio.Event()
+    release_holder = asyncio.Event()
+    release_calls = 0
+
+    async def release_account_lease(account_lease: proxy_service.AccountLease | None) -> None:
+        nonlocal release_calls
+        assert account_lease is lease
+        release_calls += 1
+        if release_calls == 1:
+            raise RuntimeError("retain the replacement lease for retry")
+        retry_started.set()
+        await allow_retry.wait()
+
+    async def hold_pending_lock() -> None:
+        async with session.pending_lock:
+            await release_holder.wait()
+
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
+    try:
+        await service._close_http_bridge_session(session)
+        original_close_task = session.resource_close_task
+        original_close_attempted = session.upstream_close_attempted
+        assert session.closed
+        assert session.pending_account_lease_releases == [lease]
+        cast(AsyncMock, session.upstream.close).assert_awaited_once()
+
+        holder = scheduler.create_task(hold_pending_lock())
+        await scheduler.drain()
+        sweep = scheduler.create_task(
+            http_bridge_helpers._release_http_bridge_unanchored_handoffs_for_request(
+                service, request_scope_id="bounded-retained-sweep"
+            )
+        )
+        await scheduler.drain()
+        assert session.pending_lock.statistics().tasks_waiting == 1
+        await scheduler.advance(4.9)
+        assert not sweep.done()
+        await scheduler.advance(0.1)
+        assert sweep.done()
+        await sweep
+
+        assert session.pending_lock.locked()
+        assert session.pending_lock.statistics().tasks_waiting == 0
+        assert service._http_bridge_detached_sessions[id(session)] is session
+        assert session.pending_account_lease_releases == [lease]
+        assert session.resource_close_task is original_close_task
+        assert session.upstream_close_attempted is original_close_attempted
+        assert release_calls == 1
+        cast(AsyncMock, session.upstream.close).assert_awaited_once()
+
+        release_holder.set()
+        await holder
+        later_sweep = scheduler.create_task(
+            http_bridge_helpers._release_http_bridge_unanchored_handoffs_for_request(
+                service, request_scope_id="later-retained-sweep"
+            )
+        )
+        await asyncio.wait_for(retry_started.wait(), timeout=1.0)
+        account_cleanup = scheduler.create_task(service.close_http_bridge_sessions_for_account(lease.account_id))
+        await scheduler.drain()
+        assert release_calls == 2
+        allow_retry.set()
+        await asyncio.gather(later_sweep, account_cleanup)
+        await scheduler.drain()
+
+        assert release_calls == 2
+        assert session.pending_account_lease_releases == []
+        assert service._http_bridge_detached_sessions == {}
+        cast(AsyncMock, session.upstream.close).assert_awaited_once()
+        assert scheduler.task_coroutines.count("_release_http_bridge_session_account_leases") == 1
+        assert scheduler.pending_timers == 0
+        assert not scheduler.owned_tasks
+    finally:
+        release_holder.set()
+        allow_retry.set()
+        await scheduler.cancel_owned_tasks()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_kind", ["admission", "handoff"])
+async def test_bounded_sweep_preserves_live_turn_owner_and_account_lease(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_kind: str,
+) -> None:
+    from app.modules.proxy._service.http_bridge import helpers as http_bridge_helpers
+
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = _RecordingVirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    session = _make_bridge_session()
+    session.upstream_control.reconnect_requested = True
+    session.upstream_control.retire_after_drain = True
+    lease = proxy_service.AccountLease(
+        lease_id="live-owner-sweep",
+        account_id=session.account.id,
+        kind="stream",
+        acquired_at=100.0,
+    )
+    session.account_lease = lease
+    if owner_kind == "admission":
+        session.admission_waiter_count = 1
+    else:
+        session.unanchored_reservation_id = "foreign-handoff-owner"
+    service._http_bridge_detached_sessions[id(session)] = session
+    release_account_lease = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_account_lease)
+
+    try:
+        await http_bridge_helpers._release_http_bridge_unanchored_handoffs_for_request(
+            service, request_scope_id="unrelated-sweep"
+        )
+        assert not session.closed
+        assert not session.upstream_close_attempted
+        assert session.account_lease is lease
+        assert service._http_bridge_detached_sessions[id(session)] is session
+        release_account_lease.assert_not_awaited()
+        cast(AsyncMock, session.upstream.close).assert_not_awaited()
+
+        session.admission_waiter_count = 0
+        session.unanchored_reservation_id = None
+        await http_bridge_helpers._release_http_bridge_unanchored_handoffs_for_request(
+            service, request_scope_id="after-owner-release"
+        )
+        await scheduler.drain()
+        assert session.closed
+        assert session.account_lease is None
+        assert service._http_bridge_detached_sessions == {}
+        release_account_lease.assert_awaited_once_with(lease)
+        cast(AsyncMock, session.upstream.close).assert_awaited_once()
+        assert scheduler.pending_timers == 0
+        assert not scheduler.owned_tasks
+    finally:
+        await scheduler.cancel_owned_tasks()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_retirement_waits_beyond_the_sweep_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = VirtualClock(monotonic_value=100.0)
+    scheduler = _RecordingVirtualScheduler(clock)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock, scheduler=scheduler)
+    session = _make_bridge_session()
+    session.upstream_control.reconnect_requested = True
+    session.upstream_control.retire_after_drain = True
+    service._http_bridge_detached_sessions[id(session)] = session
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", AsyncMock())
+    release_holder = asyncio.Event()
+
+    async def hold_pending_lock() -> None:
+        async with session.pending_lock:
+            await release_holder.wait()
+
+    try:
+        holder = scheduler.create_task(hold_pending_lock())
+        await scheduler.drain()
+        retirement = scheduler.create_task(service._retire_http_bridge_after_drain_if_ready(session))
+        await scheduler.drain()
+        assert session.pending_lock.statistics().tasks_waiting == 1
+        await scheduler.advance(6.0)
+        assert not retirement.done()
+        assert scheduler.pending_timers == 0
+        cast(AsyncMock, session.upstream.close).assert_not_awaited()
+
+        release_holder.set()
+        await holder
+        assert await retirement
+        await scheduler.drain()
+        cast(AsyncMock, session.upstream.close).assert_awaited_once()
+        assert service._http_bridge_detached_sessions == {}
+        assert scheduler.pending_timers == 0
+        assert not scheduler.owned_tasks
+    finally:
+        release_holder.set()
+        await scheduler.cancel_owned_tasks()

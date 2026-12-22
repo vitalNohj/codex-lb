@@ -24,6 +24,7 @@ from app.modules.claude_sidecar.quota import (
     snapshot_to_json,
 )
 from app.modules.settings.repository import SettingsRepository
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -458,6 +459,7 @@ async def test_expired_weekly_quota_recovers_across_dashboard_endpoints_during_u
         assert account["confidence"] == "estimated"
 
         for endpoint in ("/api/accounts", "/api/dashboard/overview"):
+            await prepare_read_snapshot(endpoint)
             response = await async_client.get(endpoint)
             assert response.status_code == 200
             sidecar = next(row for row in response.json()["accounts"] if row.get("provider") == "claude")
@@ -1309,6 +1311,7 @@ async def test_put_routing_excluded_models_patches_stored_snapshot(async_client,
     assert accounts["claude-a@example.com.json"]["excludedModels"] == ["claude-demo-*"]
     for endpoint in ("/api/accounts", "/api/dashboard/overview"):
         before = len(responsive_reads)
+        await prepare_read_snapshot(endpoint)
         response = await async_client.get(endpoint)
         assert response.status_code == 200
         assert len(responsive_reads) > before
@@ -1432,6 +1435,7 @@ async def test_poll_of_a_mixed_listing_shows_an_xai_card_beside_the_claude_card(
     assert sorted(passthrough_calls) == ["0", "1", "x1"]
     assert _FakeSidecarClient.disabled_updates == []
     for endpoint in ("/api/dashboard/overview", "/api/accounts"):
+        await prepare_read_snapshot(endpoint)
         response = await async_client.get(endpoint)
         assert response.status_code == 200
         by_id = {account["accountId"]: account for account in response.json()["accounts"]}

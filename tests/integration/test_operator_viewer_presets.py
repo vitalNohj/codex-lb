@@ -9,7 +9,7 @@ binds, the enable guard, the enrolment counts and the migration.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
@@ -35,6 +35,7 @@ from app.db.models import (
     DashboardSettings,
 )
 from app.db.session import SessionLocal
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -54,7 +55,7 @@ _TARGET_REVISION = "20260910_000000_add_totp_required_for_admin_role"
 
 
 @asynccontextmanager
-async def _client(app) -> AsyncIterator[AsyncClient]:
+async def _client(app) -> AsyncGenerator[AsyncClient]:
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
         yield client
 
@@ -226,6 +227,8 @@ async def test_viewer_reads_the_guest_surface_and_mutates_nothing(async_client: 
         assert session["user"]["role"]["slug"] == "viewer"
         assert "write" not in session["permissions"]
 
+        await prepare_read_snapshot("/api/dashboard/overview")
+
         # The guest read surface, with the same identity masking guests get (no accounts:write).
         listing = await viewer.get("/api/accounts")
         assert listing.status_code == 200, listing.text
@@ -241,6 +244,15 @@ async def test_viewer_reads_the_guest_surface_and_mutates_nothing(async_client: 
             "/api/models",
         ):
             assert (await viewer.get(path)).status_code == 200, path
+
+        # The snapshot-backed overview masks real accounts and keeps provider cards readable,
+        # exactly like the accounts listing.
+        overview = (await viewer.get("/api/dashboard/overview")).json()["accounts"]
+        listed = {item["accountId"]: item for item in listing.json()["accounts"]}
+        assert any(item["synthetic"] for item in overview)
+        for item in overview:
+            expected = listed[item["accountId"]]
+            assert (item["email"], item["displayName"]) == (expected["email"], expected["displayName"])
 
         # Inventory and topology reads are closed, like for guests.
         _assert_permission_required(await viewer.get("/api/api-keys"), Permission.API_KEYS_READ)
@@ -497,5 +509,6 @@ async def test_admin_role_policy_migration_upgrades_and_downgrades(tmp_path) -> 
         result = await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
         # A later Phase-2 revision may stack on top; the walk must still reach head.
         assert result.current_revision == _HEAD_REVISION
+        assert "totp_required_for_admin_role" in await _columns()
     finally:
         await engine.dispose()

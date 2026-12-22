@@ -56,6 +56,7 @@ export function TelemetrySettings({ disabled }: TelemetrySettingsProps) {
       />
 
       <p className="text-[13px] leading-relaxed text-muted-foreground">{t("settings.telemetry.optOutNotice")}</p>
+      <p className="text-[13px] leading-relaxed text-muted-foreground">{t("settings.telemetry.retentionNotice")}</p>
 
       {envFallback ? (
         <div className="rounded-lg border border-primary/25 bg-primary/8 px-4 py-3 text-sm font-medium text-foreground">

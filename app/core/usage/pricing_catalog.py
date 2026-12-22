@@ -7,6 +7,7 @@ import logging
 import math
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import aiohttp
@@ -40,7 +41,7 @@ def _rates(data: dict[str, JsonValue], names: dict[str, str], scale: float = 1.0
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
             raise ValueError(f"Invalid price field: {source}")
-        scaled = float(value) * scale
+        scaled = float(Decimal(str(value)) * Decimal(str(scale)))
         if not math.isfinite(scaled):
             raise ValueError(f"Invalid scaled price: {source}")
         result[target] = scaled
@@ -54,13 +55,15 @@ def _price(values: dict[str, float]) -> ModelPrice:
         "priority_",
         "flex_",
         "batch_",
+        "ultrafast_",
         "long_context_",
         "priority_long_context_",
         "flex_long_context_",
         "batch_long_context_",
+        "ultrafast_long_context_",
     ):
         group = {prefix + part + "_per_1m" for part in ("input", "output")}
-        present = (group | {prefix + "cached_input_per_1m"}) & values.keys()
+        present = (group | {prefix + "cached_input_per_1m", prefix + "cache_write_input_per_1m"}) & values.keys()
         if present and not group <= values.keys():
             raise ValueError("Incomplete tier prices")
         if present and "long_context_" in prefix and values.get("long_context_threshold_tokens", 0) <= 0:
@@ -71,7 +74,12 @@ def _price(values: dict[str, float]) -> ModelPrice:
 def parse_models_dev(payload: JsonValue) -> dict[str, ModelPrice]:
     models = _object(_object(_object(payload).get("openai")).get("models"))
     result: dict[str, ModelPrice] = {}
-    names = {"input": "input_per_1m", "output": "output_per_1m", "cache_read": "cached_input_per_1m"}
+    names = {
+        "input": "input_per_1m",
+        "output": "output_per_1m",
+        "cache_read": "cached_input_per_1m",
+        "cache_write": "cache_write_input_per_1m",
+    }
     for model, raw in models.items():
         entry = _object(raw)
         # The bare personality alias must keep resolving to the canonical Sol entry.
@@ -97,8 +105,40 @@ def parse_models_dev(payload: JsonValue) -> dict[str, ModelPrice]:
             for raw_mode in modes.values():
                 mode = _object(raw_mode)
                 tier_name = _object(_object(mode.get("provider")).get("body")).get("service_tier")
-                if tier_name in ("priority", "flex", "batch"):
-                    values.update(_rates(_object(mode.get("cost")), {k: f"{tier_name}_{v}" for k, v in names.items()}))
+                if tier_name in ("priority", "flex", "batch", "ultrafast"):
+                    mode_cost = _object(mode.get("cost"))
+                    mode_values = _rates(mode_cost, {k: f"{tier_name}_{v}" for k, v in names.items()})
+                    if tier_name == "ultrafast":
+                        mode_tiers = mode_cost.get("tiers", [])
+                        if mode_tiers or not isinstance(mode_tiers, list):
+                            try:
+                                if not isinstance(mode_tiers, list) or len(mode_tiers) > 1:
+                                    raise ValueError("Unsupported mode context tiers")
+                                mode_tier = _object(mode_tiers[0])
+                                descriptor = _object(mode_tier.get("tier"))
+                                threshold = values.get("long_context_threshold_tokens")
+                                if (
+                                    descriptor.get("type") != "context"
+                                    or threshold is None
+                                    or threshold <= 0
+                                    or descriptor.get("size") != threshold
+                                ):
+                                    raise ValueError("Mode context threshold differs from base")
+                                tier_values = _rates(
+                                    mode_tier, {k: f"{tier_name}_long_context_{v}" for k, v in names.items()}
+                                )
+                                required = {
+                                    f"{tier_name}_long_context_input_per_1m",
+                                    f"{tier_name}_long_context_output_per_1m",
+                                }
+                                if not required <= tier_values.keys():
+                                    raise ValueError("Incomplete mode context tier prices")
+                                _price({**values, **mode_values, **tier_values})
+                                mode_values.update(tier_values)
+                            except (ValueError, OverflowError):
+                                logger.debug("Ignoring unsupported ultrafast context tiers for %s", model)
+                                continue
+                    values.update(mode_values)
             result[model.lower()] = _price(values)
         except (ValueError, OverflowError):
             logger.debug("Ignoring unsupported models.dev price for %s", model)
@@ -113,6 +153,7 @@ def parse_litellm(payload: JsonValue) -> dict[str, ModelPrice]:
         "input_cost_per_token": "input_per_1m",
         "output_cost_per_token": "output_per_1m",
         "cache_read_input_token_cost": "cached_input_per_1m",
+        "cache_creation_input_token_cost": "cache_write_input_per_1m",
     }
     for model, raw in _object(payload).items():
         entry = _object(raw)
@@ -122,7 +163,7 @@ def parse_litellm(payload: JsonValue) -> dict[str, ModelPrice]:
             continue
         try:
             values = _rates(entry, base, 1_000_000)
-            for tier in ("priority", "flex", "batch"):
+            for tier in ("priority", "flex", "batch", "ultrafast"):
                 values.update(_rates(entry, {f"{k}_{tier}": f"{tier}_{v}" for k, v in base.items()}, 1_000_000))
             thresholds = {
                 int(key.split("_above_")[1].split("k_tokens")[0]) * 1000
@@ -134,7 +175,7 @@ def parse_litellm(payload: JsonValue) -> dict[str, ModelPrice]:
             if thresholds:
                 threshold = thresholds.pop()
                 values["long_context_threshold_tokens"] = float(threshold)
-                for tier in ("", "priority", "flex", "batch"):
+                for tier in ("", "priority", "flex", "batch", "ultrafast"):
                     suffix = f"_above_{threshold // 1000}k_tokens" + (f"_{tier}" if tier else "")
                     prefix = f"{tier}_long_context_" if tier else "long_context_"
                     values.update(_rates(entry, {k + suffix: prefix + v for k, v in base.items()}, 1_000_000))

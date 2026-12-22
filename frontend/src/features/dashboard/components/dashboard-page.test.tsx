@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
+import { ApiError } from "@/lib/api-client";
 import { renderWithProviders } from "@/test/utils";
 import {
   ADMIN_PERMISSIONS,
@@ -14,13 +15,18 @@ import {
 } from "@/test/mocks/factories";
 import { useAccountMutations } from "@/features/accounts/hooks/use-accounts";
 import { useAuthStore } from "@/features/auth/hooks/use-auth";
-import { useDashboard, useDashboardProjections } from "@/features/dashboard/hooks/use-dashboard";
+import {
+  useDashboard,
+  useDashboardProjections,
+  useDashboardRequestActivity,
+} from "@/features/dashboard/hooks/use-dashboard";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
 import { useConversations } from "@/features/dashboard/hooks/use-conversations";
 import { DEFAULT_DASHBOARD_LAYOUT } from "@/features/dashboard/layout";
 import { buildDashboardView } from "@/features/dashboard/utils";
 import type { AccountListSort } from "@/features/dashboard/components/account-list";
 import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
 
 import { DashboardPage } from "./dashboard-page";
 
@@ -51,6 +57,11 @@ vi.mock("@/features/accounts/hooks/use-accounts", () => ({
 vi.mock("@/features/dashboard/hooks/use-dashboard", () => ({
   useDashboard: vi.fn(),
   useDashboardProjections: vi.fn(),
+  useDashboardRequestActivity: vi.fn(),
+}));
+
+vi.mock("@/features/reports/date", () => ({
+  getBrowserReportsTimeZone: vi.fn(),
 }));
 
 vi.mock("@/features/dashboard/hooks/use-request-logs", async (importOriginal) => {
@@ -171,6 +182,8 @@ vi.mock("@/features/dashboard/components/weekly-credits-pace-card", () => ({
 const useAccountMutationsMock = vi.mocked(useAccountMutations);
 const useDashboardMock = vi.mocked(useDashboard);
 const useDashboardProjectionsMock = vi.mocked(useDashboardProjections);
+const useDashboardRequestActivityMock = vi.mocked(useDashboardRequestActivity);
+const getBrowserReportsTimeZoneMock = vi.mocked(getBrowserReportsTimeZone);
 const useRequestLogsMock = vi.mocked(useRequestLogs);
 const useConversationsMock = vi.mocked(useConversations);
 const buildDashboardViewMock = vi.mocked(buildDashboardView);
@@ -205,6 +218,9 @@ describe("DashboardPage", () => {
     useAccountMutationsMock.mockReset();
     useDashboardMock.mockReset();
     useDashboardProjectionsMock.mockReset();
+    useDashboardRequestActivityMock.mockReset();
+    getBrowserReportsTimeZoneMock.mockReset();
+    getBrowserReportsTimeZoneMock.mockReturnValue("UTC");
     useRequestLogsMock.mockReset();
     useConversationsMock.mockReset();
     buildDashboardViewMock.mockReset();
@@ -227,8 +243,15 @@ describe("DashboardPage", () => {
       },
       accountListSort: null,
       splitViewEnabled: false,
+      dashboardDisplayMode: "weeklyPace",
       initialized: true,
     });
+    useDashboardRequestActivityMock.mockReturnValue({
+      data: undefined,
+      error: null,
+      isFetching: false,
+      isPending: false,
+    } as unknown as ReturnType<typeof useDashboardRequestActivity>);
   });
 
   function mockReadyDashboard(
@@ -261,6 +284,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: [],
         conversationId: null,
@@ -274,6 +298,7 @@ describe("DashboardPage", () => {
         offset: 0,
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         statuses: [],
         modelOptions: [],
         since: undefined,
@@ -282,6 +307,7 @@ describe("DashboardPage", () => {
         since: undefined,
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
       },
       logsQuery: {
@@ -329,6 +355,22 @@ describe("DashboardPage", () => {
     return overview;
   }
 
+  it.each(["request-logs", "conversations"])("resumes only the selected %s list after leaving full-screen Accounts", async (view) => {
+    window.history.pushState({}, "", `/dashboard?accountsFullscreen=1&view=${view}`);
+    mockReadyDashboard();
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByRole("heading", { name: "Accounts" })).toBeInTheDocument();
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+
+    await userEvent.click(screen.getByRole("button", { name: "View accounts full screen" }));
+
+    expect(useRequestLogsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "request-logs" }));
+    expect(useConversationsMock).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: view === "conversations" }));
+  });
+
   it("keeps the page-wide skeleton while overview data is unavailable", () => {
     mockReadyDashboard();
     useDashboardMock.mockReturnValue({
@@ -342,6 +384,36 @@ describe("DashboardPage", () => {
     expect(screen.getByTestId("dashboard-skeleton")).toBeInTheDocument();
     expect(screen.queryByTestId("stats-grid")).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Accounts" })).not.toBeInTheDocument();
+  });
+
+  it("keeps cold warming responses in loading state between polls", () => {
+    mockReadyDashboard();
+    useDashboardMock.mockReturnValue({
+      data: undefined, isFetching: false, isPending: false,
+      error: new ApiError({ status: 503, code: "read_snapshot_warming", message: "Preparing" }),
+    } as unknown as ReturnType<typeof useDashboard>);
+    renderWithProviders(<DashboardPage />);
+    expect(screen.getByTestId("dashboard-skeleton")).toBeInTheDocument();
+    expect(screen.queryByText("Request failed")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])("shows exactly one freshness notice with weekly pace=%s", (pace) => {
+    const overview = mockReadyDashboard();
+    overview.snapshot = {
+      generatedAt: "2026-10-23T00:00:00Z", stale: false, refreshing: true,
+      lastError: null, generation: 1, refreshIntervalSeconds: 300,
+    };
+    if (pace) {
+      // The card is mocked; only the presence/absence of the layout branch matters.
+      buildDashboardViewMock.mockReturnValue({
+        stats: [], weeklyCreditPace: {}, primaryUsageItems: [], secondaryUsageItems: [],
+        primaryTotal: 0, secondaryTotal: 0, safeLinePrimary: null, safeLineSecondary: null, requestLogs: [],
+      } as unknown as ReturnType<typeof buildDashboardView>);
+    }
+    renderWithProviders(<DashboardPage />);
+    expect(screen.getAllByTestId("read-snapshot-status")).toHaveLength(1);
+    expect(screen.queryByTestId("weekly-credits-pace-card") !== null).toBe(pace);
   });
 
   it("renders request-log loading inside its section without hiding overview content", () => {
@@ -620,6 +692,71 @@ describe("DashboardPage", () => {
     expect(screen.getByRole("radio", { name: "View accounts as cards" })).toHaveAttribute("aria-checked", "true");
   });
 
+  it("replaces only the weekly pace slot with request activity", () => {
+    mockReadyDashboard();
+    useDashboardPreferencesStore.setState({ dashboardDisplayMode: "requestHeatmap" });
+    useDashboardRequestActivityMock.mockReturnValue({
+      data: { days: [] },
+      error: null,
+      isFetching: false,
+      isPending: false,
+    } as unknown as ReturnType<typeof useDashboardRequestActivity>);
+
+    renderWithProviders(<DashboardPage />);
+
+    expect(screen.getByTestId("usage-donuts")).toBeInTheDocument();
+    expect(screen.getByTestId("request-activity-heatmap")).toBeInTheDocument();
+    expect(screen.queryByTestId("weekly-credits-pace-card")).not.toBeInTheDocument();
+    expect(useDashboardRequestActivityMock).toHaveBeenCalledWith(true, "UTC");
+  });
+
+  it("advances the heatmap calendar across UTC midnight when request counts are unchanged", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date("2026-12-10T23:59:30Z"));
+      mockReadyDashboard();
+      useDashboardPreferencesStore.setState({ dashboardDisplayMode: "requestHeatmap" });
+      const unchangedData = { days: [{ date: "2026-12-10", requests: 1 }] };
+      let dataUpdatedAt = Date.now();
+      useDashboardRequestActivityMock.mockImplementation(() => ({
+        data: unchangedData,
+        dataUpdatedAt,
+        error: null,
+        isFetching: false,
+        isPending: false,
+      }) as unknown as ReturnType<typeof useDashboardRequestActivity>);
+
+      const { rerender } = renderWithProviders(<DashboardPage />);
+
+      const cellsBefore = screen.getAllByTestId("request-activity-cell");
+      expect(cellsBefore.at(-1)).toHaveAttribute("data-date", "2026-12-10");
+
+      // Advance past UTC midnight without changing the response reference.
+      act(() => {
+        vi.advanceTimersByTime(31_000);
+      });
+
+      const cellsAfterMidnight = screen.getAllByTestId("request-activity-cell");
+      expect(cellsAfterMidnight.at(-1)).toHaveAttribute("data-date", "2026-12-11");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-10"),
+      ).toHaveAttribute("data-count", "1");
+      expect(
+        cellsAfterMidnight.find((cell) => cell.getAttribute("data-date") === "2026-12-11"),
+      ).toHaveAttribute("data-count", "0");
+
+      // Same-day poll updates dataUpdatedAt with the same data reference and keeps the Dec 11 end date.
+      dataUpdatedAt = Date.now();
+      rerender(<DashboardPage />);
+      expect(screen.getAllByTestId("request-activity-cell").at(-1)).toHaveAttribute(
+        "data-date",
+        "2026-12-11",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("switches the Accounts section to list view", async () => {
     const user = userEvent.setup();
     const overview = mockReadyDashboard();
@@ -814,6 +951,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: ["ok"],
         conversationId: "conv_page_badge",
@@ -867,6 +1005,7 @@ describe("DashboardPage", () => {
         timeframe: "24h",
         accountIds: ["acc_primary"],
         apiKeyIds: ["key_1"],
+        upstreams: ["src_vllm", "src_markup", "src_placeholder", "src_not_in_options"],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["ok"],
         conversationId: "conv_page_summary",
@@ -895,6 +1034,12 @@ describe("DashboardPage", () => {
           apiKeys: [{ id: "key_1", name: "Primary Key" }],
           modelOptions: [{ model: "gpt-5.1", reasoningEffort: "high" }],
           statuses: ["ok"],
+          upstreams: [
+            { id: "src_vllm", type: "model_source", displayName: "Local vLLM", modelSourceKind: "openai_compatible", isDeleted: false },
+            // Source names that Trans would otherwise parse as markup or interpolate.
+            { id: "src_markup", type: "model_source", displayName: '<0 style="color:red">x</0> & "q"', modelSourceKind: "openai_compatible", isDeleted: false },
+            { id: "src_placeholder", type: "model_source", displayName: "{{cost}}", modelSourceKind: "openai_compatible", isDeleted: false },
+          ],
         },
         error: null,
       },
@@ -946,10 +1091,80 @@ describe("DashboardPage", () => {
     expect(summaryEl.textContent).toMatch(/gpt-5\.1 \(high\)/);
     expect(summaryEl.textContent).toMatch(/primary@example\.com/);
     expect(summaryEl.textContent).toMatch(/Primary Key/);
+    // Lists the upstream selection by label, falling back to the id when options lack it;
+    // markup-like and placeholder-like source names render as literal text, not parsed or interpolated by Trans
+    expect(summaryEl.textContent).toContain('Local vLLM, <0 style="color:red">x</0> & "q", {{cost}}, src_not_in_options');
+    expect(summaryEl.textContent).not.toMatch(/src_vllm/);
+    // Uses search value, not raw API key ID
     expect(summaryEl.textContent).toMatch(/"quota"/);
     expect(summaryEl.textContent).not.toMatch(/acc_primary/);
     expect(summaryEl.textContent).not.toMatch(/key_1/);
     expect(summaryEl.textContent).not.toMatch(/:::/);
+  });
+
+  it("renders placeholder-like live source names like {{cost}} literally in the conversation summary", () => {
+    mockReadyDashboard();
+
+    useRequestLogsMock.mockReturnValue({
+      filters: {
+        search: "",
+        timeframe: "all",
+        accountIds: [],
+        apiKeyIds: [],
+        upstreams: ["src_cost_literal"],
+        modelOptions: [],
+        statuses: [],
+        conversationId: "conv_cost_literal",
+        limit: 25,
+        offset: 0,
+      },
+      listFilters: { search: undefined, limit: 25, offset: 0, accountIds: [], apiKeyIds: [], statuses: [], modelOptions: [], since: undefined, conversationId: "conv_cost_literal" },
+      facetFilters: { since: undefined, accountIds: [], apiKeyIds: [], modelOptions: [] },
+      logsQuery: {
+        data: {
+          requests: [],
+          total: 0,
+          hasMore: false,
+          conversation: { requestCount: 5, aggregatedCostUsd: 3.14 },
+        },
+        isFetching: false,
+        error: null,
+        isLoading: false,
+        isPending: false,
+        isSuccess: true,
+        refetch: vi.fn(),
+      },
+      optionsQuery: {
+        data: {
+          accountIds: [],
+          apiKeys: [],
+          modelOptions: [],
+          statuses: [],
+          upstreams: [
+            { id: "src_cost_literal", type: "model_source", displayName: "{{cost}}", modelSourceKind: "openai_compatible", isDeleted: false },
+          ],
+        },
+        error: null,
+      },
+      updateFilters: vi.fn(),
+    } as unknown as ReturnType<typeof useRequestLogs>);
+
+    buildDashboardViewMock.mockReturnValue({
+      stats: [],
+      weeklyCreditPace: null,
+      primaryUsageItems: [],
+      secondaryUsageItems: [],
+      primaryTotal: 0,
+      secondaryTotal: 0,
+      safeLinePrimary: null,
+      safeLineSecondary: null,
+      requestLogs: [],
+    } as ReturnType<typeof buildDashboardView>);
+
+    renderWithProviders(<DashboardPage />);
+
+    const summaryEl = screen.getByText((_, el) => el?.tagName === "P" && (el?.textContent?.includes("The conversation conv_cost_literal") ?? false));
+    expect(summaryEl.textContent).toContain("cost = $3.14 — filters: {{cost}}");
   });
 
   it("never exposes raw IDs when option lists are empty or missing", () => {
@@ -962,6 +1177,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_missing"],
         apiKeyIds: ["key_missing"],
+        upstreams: [],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["error"],
         conversationId: "conv_safety",
@@ -1028,6 +1244,7 @@ describe("DashboardPage", () => {
         timeframe: "all",
         accountIds: [],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: [],
         conversationId: "conv_no_suffix",
@@ -1087,6 +1304,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_primary"],
         apiKeyIds: [],
+        upstreams: [],
         modelOptions: [],
         statuses: ["ok"],
         conversationId: "conv_dismiss_preserve",
@@ -1146,6 +1364,7 @@ describe("DashboardPage", () => {
         timeframe: "7d",
         accountIds: ["acc_primary"],
         apiKeyIds: ["key_1"],
+        upstreams: [],
         modelOptions: ["gpt-5.1:::high"],
         statuses: ["ok"],
         conversationId: "conv_reset_all",
@@ -1197,6 +1416,7 @@ describe("DashboardPage", () => {
       timeframe: "all",
       accountIds: [],
       apiKeyIds: [],
+      upstreams: [],
       modelOptions: [],
       statuses: [],
       conversationId: null,

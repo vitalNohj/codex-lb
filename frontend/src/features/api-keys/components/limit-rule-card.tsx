@@ -45,6 +45,7 @@ const EFFORT_LABELS: Record<(typeof ENFORCED_REASONING_EFFORTS)[number], string>
   xhigh: "common.reasoning.xhigh",
   max: "common.reasoning.max",
   ultra: "common.reasoning.ultra",
+  persistent: "common.reasoning.persistent",
 };
 
 function isLimitType(v: string): v is LimitType {

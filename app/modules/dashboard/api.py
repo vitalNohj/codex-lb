@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 
@@ -25,6 +25,7 @@ from app.modules.dashboard.schemas import (
     DashboardOverviewResponse,
     DashboardOverviewTimeframeKey,
     DashboardProjectionsResponse,
+    DashboardRequestActivityResponse,
     DashboardSyncStatusResponse,
 )
 from app.modules.model_sources.catalog import source_models_to_upstream_models
@@ -40,6 +41,7 @@ from app.modules.proxy.opencode_go_sidecar_dispatch import (
 )
 from app.modules.proxy.openrouter_sidecar_dispatch import load_openrouter_sidecar_config, openrouter_is_usable
 from app.modules.proxy.orcarouter_sidecar_dispatch import load_orcarouter_sidecar_config, orcarouter_is_usable
+from app.modules.read_snapshots.service import SnapshotReader
 
 logger = logging.getLogger(__name__)
 
@@ -57,13 +59,16 @@ router = APIRouter(
 )
 async def get_overview(
     timeframe: DashboardOverviewTimeframeKey = Query("7d"),
+    timezone_hint: str | None = Query(None, alias="timezone", max_length=100),
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardOverviewResponse:
-    return await context.service.get_overview(
-        timeframe,
+    payload = await SnapshotReader(context.session).dashboard(
+        timeframe=timeframe,
         redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
+        timezone_hint=timezone_hint,
     )
+    return DashboardOverviewResponse.model_validate(payload)
 
 
 @router.get(
@@ -85,7 +90,20 @@ async def get_sync_status(
 async def get_projections(
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardProjectionsResponse:
-    return await context.service.get_projections()
+    payload = await SnapshotReader(context.session).dashboard(timeframe=None)
+    return DashboardProjectionsResponse.model_validate(payload)
+
+
+@router.get(
+    "/dashboard/request-activity",
+    response_model=DashboardRequestActivityResponse,
+    dependencies=[Depends(require_dashboard_permission(Permission.ACCOUNTS_READ))],
+)
+async def get_request_activity(
+    timezone_name: Annotated[str | None, Query(alias="timezone")] = None,
+    context: DashboardContext = Depends(get_dashboard_context),
+) -> DashboardRequestActivityResponse:
+    return await context.service.get_request_activity(timezone_name)
 
 
 @router.get("/models", dependencies=[Depends(require_dashboard_permission(Permission.DASHBOARD_READ))])
@@ -100,7 +118,7 @@ async def list_models(
     """
     registry = get_model_registry()
     models_by_slug = registry.get_models_with_fallback()
-    allowed_efforts = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    allowed_efforts = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 
     def _normalize_effort(value: str | None) -> str | None:
         if not isinstance(value, str):
@@ -110,11 +128,15 @@ async def list_models(
             return normalized
         return None
 
+    # Offer every model that becomes listable once selected. That includes Codex
+    # shell-command models upstream flags API-unsupported: naming one in a key's
+    # allowlist is the only way to list it in that key's OpenAI-compatible catalog.
     models = [
         {
             "id": slug,
             "name": model.display_name or slug,
             "sourceOnly": False,
+            "apiUnsupported": not model.supported_in_api,
             "supportedReasoningEfforts": list(
                 dict.fromkeys(
                     effort
@@ -125,7 +147,7 @@ async def list_models(
             "defaultReasoningEffort": _normalize_effort(model.default_reasoning_level),
         }
         for slug, model in models_by_slug.items()
-        if is_public_model(model, None)
+        if is_public_model(model, {model.slug})
     ]
     seen_model_ids = {str(model["id"]) for model in models}
     sidecar_config = await load_sidecar_config()
@@ -269,6 +291,7 @@ async def list_models(
                 "id": source_model.slug,
                 "name": source_model.display_name or source_model.slug,
                 "sourceOnly": True,
+                "apiUnsupported": False,
             }
         )
     return {"models": models}

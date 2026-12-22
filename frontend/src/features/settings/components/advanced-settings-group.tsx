@@ -105,13 +105,13 @@ export function AdvancedSettingsGroup({
         aria-label={open ? t(labels.hide) : t(labels.show)}
         className="flex w-full items-center gap-3 rounded-xl p-5 text-left transition-colors hover:bg-accent/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60 sm:p-6"
       >
-        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary ring-1 ring-primary/20">
-          <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block text-base font-semibold leading-tight tracking-tight">{t(labels.title)}</span>
-          <span data-testid={descriptionTestId} className="mt-1 block text-sm leading-relaxed text-muted-foreground">
-            {t(labels.description, descriptionValues)}
+          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/12 text-primary ring-1 ring-primary/20">
+            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-base font-semibold leading-tight tracking-tight">{t(labels.title)}</span>
+            <span data-testid={descriptionTestId} className="mt-1 block text-sm leading-relaxed text-muted-foreground">
+              {descriptionValues ? t(labels.description, descriptionValues) : t(labels.description)}
           </span>
         </span>
         <ChevronRight

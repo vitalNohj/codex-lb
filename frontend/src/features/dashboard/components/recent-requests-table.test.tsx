@@ -126,6 +126,18 @@ describe("RecentRequestsTable", () => {
     expect(within(openRequestDetails()).getByText(label)).toBeInTheDocument();
   });
 
+  it("shows historical account and affinity in request details", () => {
+    render(<RecentRequestsTable {...PAGINATION_PROPS} accounts={[]} requests={[{
+      ...VIEW_MODE_REQUEST, stickyKeySource: "thread_header", stickyKind: "prompt_cache", stickyKeyHash: "routing-hash",
+    }]} />);
+    const dialog = openRequestDetails();
+    expect(within(dialog).getByText("Historical routing")).toBeInTheDocument();
+    expect(within(dialog).getByText("thread_header")).toBeInTheDocument();
+    expect(within(dialog).getByText("prompt_cache")).toBeInTheDocument();
+    expect(within(dialog).getByText("routing-hash")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Copy account ID" })).toBeInTheDocument();
+  });
+
   it("renders the exact simplified column set with plan inside Account", () => {
     render(
       <RecentRequestsTable
@@ -310,6 +322,55 @@ describe("RecentRequestsTable", () => {
     });
 
     expect(writeText).toHaveBeenCalledWith(longError);
+  });
+
+  it.each(["client_disconnected", "interrupted"])("renders cancelled %s requests with a distinct non-error badge", (errorCode) => {
+    render(
+      <RecentRequestsTable
+        {...PAGINATION_PROPS}
+        accounts={[]}
+        requests={[
+          {
+            requestedAt: ISO,
+            accountId: "acc-cancelled",
+            planType: "plus",
+            apiKeyName: "Key Cancelled",
+            apiKeyId: "key-cancelled",
+            requestId: "req-cancelled",
+            conversationId: null,
+            requestKind: "normal",
+            model: "gpt-5.1",
+            source: null,
+            serviceTier: null,
+            requestedServiceTier: null,
+            actualServiceTier: null,
+            transport: "http",
+            ...NULL_USERAGENT_METADATA,
+            status: "cancelled",
+            errorCode,
+            errorMessage: null,
+            ...NULL_FAILURE_METADATA,
+            tokens: 1,
+            inputTokens: 1,
+            outputTokens: 0,
+            outputTokensRaw: 0,
+            reasoningTokens: null,
+            cachedInputTokens: 0,
+            reasoningEffort: null,
+            costUsd: 0,
+            costBreakdown: null,
+            latencyMs: 10,
+            latencyFirstTokenMs: null,
+            latencyQueueMs: null,
+          },
+        ]}
+      />,
+    );
+
+    const badge = screen.getByText("Cancelled");
+
+    expect(badge).toHaveClass("bg-sky-500/15");
+    expect(badge).not.toHaveClass("bg-zinc-500/15");
   });
 
   it("neutralizes errors from disabled capability request rows", () => {
@@ -2070,5 +2131,72 @@ describe("RecentRequestsTable account cell", () => {
     );
 
     expect(screen.getByText("Unassigned")).toBeInTheDocument();
+  });
+});
+
+describe("RecentRequestsTable model-source attribution", () => {
+  beforeEach(() => {
+    useAuthStore.setState({
+      role: "admin",
+      permissions: ADMIN_PERMISSIONS,
+      canWrite: true,
+    });
+  });
+
+  it("shows a model-source badge on the row and the source id and kind in details", () => {
+    render(
+      <RecentRequestsTable
+        {...PAGINATION_PROPS}
+        accounts={[]}
+        requests={[
+          {
+            ...VIEW_MODE_REQUEST,
+            accountId: null,
+            source: "model_source",
+            modelSourceId: "src_vllm",
+            modelSourceKind: "openai_compatible",
+          },
+        ]}
+      />,
+    );
+
+    const badge = screen.getByText("Model source");
+    expect(badge.closest("[title]")).toHaveAttribute("title", "src_vllm");
+
+    const dialog = openRequestDetails();
+    expect(within(dialog).getByText("src_vllm")).toBeInTheDocument();
+    expect(within(dialog).getByText("openai_compatible")).toBeInTheDocument();
+  });
+
+  it("labels the badge with the upstream name so two sources stay distinct", () => {
+    render(
+      <RecentRequestsTable
+        {...PAGINATION_PROPS}
+        total={2}
+        accounts={[]}
+        modelSourceLabels={new Map([["src_a", "Local vLLM"], ["src_b", "Backup gateway"]])}
+        requests={[
+          { ...VIEW_MODE_REQUEST, requestId: "req-a", accountId: null, modelSourceId: "src_a", modelSourceKind: "openai_compatible" },
+          { ...VIEW_MODE_REQUEST, requestId: "req-b", accountId: null, modelSourceId: "src_b", modelSourceKind: "openai_compatible" },
+        ]}
+      />,
+    );
+
+    expect(screen.getByText("Local vLLM").closest("[title]")).toHaveAttribute("title", "src_a");
+    expect(screen.getByText("Backup gateway").closest("[title]")).toHaveAttribute("title", "src_b");
+  });
+
+  it("renders subscription rows without model-source attribution", () => {
+    render(
+      <RecentRequestsTable
+        {...PAGINATION_PROPS}
+        accounts={[]}
+        requests={[VIEW_MODE_REQUEST]}
+      />,
+    );
+
+    expect(screen.queryByText("Model source")).not.toBeInTheDocument();
+    const dialog = openRequestDetails();
+    expect(within(dialog).queryByText("Model source")).not.toBeInTheDocument();
   });
 });

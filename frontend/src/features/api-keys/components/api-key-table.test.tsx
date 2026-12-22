@@ -1,8 +1,9 @@
-import { screen, within } from "@testing-library/react";
+import { cleanup, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { ApiKeyTable } from "@/features/api-keys/components/api-key-table";
+import i18n from "@/i18n";
 import { createApiKey, createDefaultApiKeys } from "@/test/mocks/factories";
 import { renderWithProviders } from "@/test/utils";
 
@@ -109,7 +110,7 @@ describe("ApiKeyTable", () => {
     );
 
     const row = screen.getAllByRole("row")[1];
-    expect(within(row).getByText("Cost: $0.00/$500.00 weekly gpt-5.1, gpt-5.4")).toBeInTheDocument();
+    expect(within(row).getByText("Cost: $0.00/$500.00 Weekly gpt-5.1, gpt-5.4")).toBeInTheDocument();
   });
 
   it("shows a rule effort in the limit summary, including an effort-only rule", () => {
@@ -153,7 +154,7 @@ describe("ApiKeyTable", () => {
     );
 
     const row = screen.getAllByRole("row")[1];
-    expect(within(row).getByText("Tokens: 0/1K weekly gpt-5.3-codex · max | Effort: high claude-opus, claude-sonnet")).toBeInTheDocument();
+    expect(within(row).getByText("Tokens: 0/1K Weekly gpt-5.3-codex · max | Effort: high claude-opus, claude-sonnet")).toBeInTheDocument();
   });
 
   it("badges shared keys only", () => {
@@ -174,6 +175,40 @@ describe("ApiKeyTable", () => {
     const rows = screen.getAllByRole("row");
     expect(within(rows[1]).getByText("Shared")).toBeInTheDocument();
     expect(within(rows[2]).queryByText("Shared")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["daily", "日次"],
+    ["weekly", "週次"],
+    ["monthly", "月次"],
+    ["5h", "5h"],
+    ["7d", "7d"],
+  ] as const)("localizes the %s limit period in Japanese while preserving amounts", async (limitWindow, label) => {
+    await i18n.changeLanguage("ja");
+    try {
+      const key = createApiKey();
+      const limit = { ...key.limits[0], limitWindow, currentValue: 10, maxValue: 100 };
+      renderWithProviders(
+        <ApiKeyTable
+          keys={[createApiKey({ limits: [
+            limit,
+            { ...limit, id: 2, limitType: "cost_usd", currentValue: 1_000_000, maxValue: 10_000_000 },
+            { ...limit, id: 3, limitType: "credits" },
+          ] })]}
+          busy={false}
+          onEdit={vi.fn()}
+          onDelete={vi.fn()}
+          onRegenerate={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByRole("cell", {
+        name: `トークン: 10/100 ${label} | コスト: $1.00/$10.00 ${label} | クレジット: 10/100 ${label}`,
+      })).toBeInTheDocument();
+    } finally {
+      cleanup();
+      await i18n.changeLanguage("en");
+    }
   });
 
   it("renders traffic class labels in the traffic column", () => {

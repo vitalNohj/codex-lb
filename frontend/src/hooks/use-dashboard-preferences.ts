@@ -11,6 +11,7 @@ const ACCOUNT_LIST_SORT_STORAGE_KEY = "codex-lb-dashboard-account-list-sort";
 const ACCOUNT_PANEL_HEIGHT_STORAGE_KEY = "codex-lb-dashboard-account-panel-height";
 const SPLIT_VIEW_STORAGE_KEY = "codex-lb-dashboard-split-view";
 const DASHBOARD_REFRESH_STORAGE_KEY = "codex-lb-dashboard-refresh-seconds";
+export const DASHBOARD_DISPLAY_MODE_STORAGE_KEY = "codex-lb-dashboard-display-mode";
 
 /** Bounds for the operator-resized accounts panel, in px. */
 export const ACCOUNT_PANEL_MIN_HEIGHT_PX = 160;
@@ -18,7 +19,8 @@ export const ACCOUNT_PANEL_MAX_HEIGHT_PX = 2400;
 
 export type DashboardRefreshSeconds = 5 | 15 | 30 | 60;
 
-export type DashboardAccountViewMode = "cards" | "list";
+export type DashboardAccountViewMode = "cards" | "list" | "compact";
+export type DashboardDisplayMode = "weeklyPace" | "requestHeatmap";
 export type DashboardRequestLogViewMode = "simplified" | "expanded";
 
 export type AccountTypeKey =
@@ -71,6 +73,7 @@ type DashboardPreferencesState = {
   /** Wide-screen layout: page spans the viewport and sections sit side by side. */
   splitViewEnabled: boolean;
   refreshSeconds: DashboardRefreshSeconds;
+  dashboardDisplayMode: DashboardDisplayMode;
   initialized: boolean;
   initializePreferences: () => void;
   setAccountBurnrateEnabled: (enabled: boolean) => void;
@@ -81,6 +84,7 @@ type DashboardPreferencesState = {
   setAccountPanelHeight: (height: number | null) => void;
   setSplitViewEnabled: (enabled: boolean) => void;
   setRefreshSeconds: (seconds: DashboardRefreshSeconds) => void;
+  setDashboardDisplayMode: (mode: DashboardDisplayMode) => void;
 };
 
 const ACCOUNT_LIST_SORT_KEYS: AccountListSortKey[] = [
@@ -116,7 +120,7 @@ function readStoredAccountViewMode(): DashboardAccountViewMode | null {
     return null;
   }
   const stored = window.localStorage.getItem(ACCOUNT_VIEW_MODE_STORAGE_KEY);
-  return stored === "cards" || stored === "list" ? stored : null;
+  return stored === "cards" || stored === "list" || stored === "compact" ? stored : null;
 }
 
 function readStoredRequestLogViewMode(): DashboardRequestLogViewMode | null {
@@ -202,6 +206,14 @@ function readStoredRefreshSeconds(): DashboardRefreshSeconds | null {
     : null;
 }
 
+function readStoredDashboardDisplayMode(): DashboardDisplayMode | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const stored = window.localStorage.getItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY);
+  return stored === "weeklyPace" || stored === "requestHeatmap" ? stored : null;
+}
+
 function persistAccountBurnrateEnabled(enabled: boolean): void {
   if (typeof window === "undefined") {
     return;
@@ -275,6 +287,17 @@ function persistRefreshSeconds(seconds: DashboardRefreshSeconds): void {
   window.localStorage.setItem(DASHBOARD_REFRESH_STORAGE_KEY, String(seconds));
 }
 
+function persistDashboardDisplayMode(mode: DashboardDisplayMode): void {
+  if (typeof window === "undefined") {
+    return;
+  }
+  try {
+    window.localStorage.setItem(DASHBOARD_DISPLAY_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Storage can be full or blocked. Keep the in-memory preference.
+  }
+}
+
 export const useDashboardPreferencesStore = create<DashboardPreferencesState>((set, get) => ({
   accountBurnrateEnabled: true,
   accountViewMode: "cards",
@@ -284,6 +307,7 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   accountPanelHeight: null,
   splitViewEnabled: false,
   refreshSeconds: 15,
+  dashboardDisplayMode: "weeklyPace",
   initialized: false,
   initializePreferences: () => {
     const accountBurnrateEnabled = readStoredAccountBurnrateEnabled() ?? true;
@@ -294,12 +318,14 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
     const accountPanelHeight = readStoredAccountPanelHeight();
     const splitViewEnabled = readStoredSplitViewEnabled();
     const refreshSeconds = readStoredRefreshSeconds() ?? 15;
+    const dashboardDisplayMode = readStoredDashboardDisplayMode() ?? "weeklyPace";
     persistAccountBurnrateEnabled(accountBurnrateEnabled);
     persistAccountViewMode(accountViewMode);
     persistRequestLogViewMode(requestLogViewMode);
     persistAccountTypeVisibility(accountTypeVisibility);
     persistAccountListSort(accountListSort);
     persistRefreshSeconds(refreshSeconds);
+    persistDashboardDisplayMode(dashboardDisplayMode);
     set({
       accountBurnrateEnabled,
       accountViewMode,
@@ -309,6 +335,7 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
       accountPanelHeight,
       splitViewEnabled,
       refreshSeconds,
+      dashboardDisplayMode,
       initialized: true,
     });
   },
@@ -348,5 +375,9 @@ export const useDashboardPreferencesStore = create<DashboardPreferencesState>((s
   setRefreshSeconds: (seconds) => {
     persistRefreshSeconds(seconds);
     set({ refreshSeconds: seconds, initialized: true });
+  },
+  setDashboardDisplayMode: (mode) => {
+    persistDashboardDisplayMode(mode);
+    set({ dashboardDisplayMode: mode, initialized: true });
   },
 }));

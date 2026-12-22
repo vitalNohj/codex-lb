@@ -20,6 +20,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { limitWindowLabel } from "@/features/api-keys/limit-windows";
 import { formatRuleModels } from "@/features/api-keys/components/limit-rules-utils";
 import type { ApiKey, LimitRule, LimitType } from "@/features/api-keys/schemas";
 import { useDateDisplayFormatStore, type DateDisplayFormat } from "@/hooks/use-date-format";
@@ -60,12 +61,10 @@ function formatLimitSummary(limits: LimitRule[], t: ReturnType<typeof useTransla
       const max = isCost
         ? `$${(l.maxValue / 1_000_000).toFixed(2)}`
         : formatCompactNumber(l.maxValue);
-      // The compact summary keeps the raw window id ("weekly"), except a
-      // one-time budget, whose id would not tell the reader it never resets.
       const suffix =
         l.limitWindow === "lifetime"
           ? t("apiKeys.limitWindowsShort.lifetime", { defaultValue: "one-time" })
-          : l.limitWindow;
+          : limitWindowLabel(l.limitWindow, t);
       return `${type}: ${current}/${max} ${suffix}${modelSuffix}${effort}`;
     })
     .filter((summary) => summary.length > 0)

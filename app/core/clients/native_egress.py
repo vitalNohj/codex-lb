@@ -8,8 +8,8 @@ import logging
 import math
 import os
 import shutil
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol, cast
@@ -38,6 +38,8 @@ _REQUIRED_NATIVE_CAPABILITIES = frozenset(
         "websocket",
         "websocket_responses_events_v1",
         "websocket_responses_routing_v1",
+        "websocket_close_frame_provenance_v1",
+        "websocket_ipc_fragments_v1",
         "websocket_send_ack",
     }
 )
@@ -53,9 +55,21 @@ _NATIVE_EVENT_LINE_LIMIT = 24 * 1024 * 1024
 # the shared reader hostage.
 _NATIVE_STREAM_QUEUE_LIMIT = 4096
 _NATIVE_STREAM_QUEUE_BYTES_LIMIT = 32 * 1024 * 1024
-_NATIVE_WEBSOCKET_MESSAGE_QUEUE_LIMIT = 64
 _NATIVE_CANCEL_TIMEOUT_SECONDS = 2.0
 _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS = 30.0
+_NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS = 180.0
+_NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES = 64 * 1024
+_NATIVE_WEBSOCKET_SEND_MIN_BYTES_PER_SECOND = 128 * 1024
+
+
+def _websocket_send_timeout_seconds(payload_bytes: int) -> float:
+    """Compute the send acknowledgement deadline for a WebSocket frame."""
+
+    base = _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS
+    if payload_bytes <= _NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES:
+        return base
+    extra = (payload_bytes - _NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES) / _NATIVE_WEBSOCKET_SEND_MIN_BYTES_PER_SECOND
+    return min(max(base, _NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS), base + extra)
 
 
 def _event_payload_size(item: object) -> int:
@@ -83,20 +97,16 @@ def _event_payload_size(item: object) -> int:
     return 0
 
 
-class _BoundedEventQueue(asyncio.Queue[dict[str, object] | BaseException]):
-    """``asyncio.Queue`` whose ``full()`` also trips on a queued-bytes budget.
+class _BoundedPayloadQueue[T](asyncio.Queue[T]):
+    """Nonblocking delivery with independent item-count and payload-byte bounds."""
 
-    ``put_nowait`` consults ``full()`` before enqueueing, so the reader's
-    existing ``QueueFull`` handling covers both the event cap and the byte
-    budget without any change to the put/get call sites.
-    """
-
-    def __init__(self, *, max_events: int, max_bytes: int) -> None:
+    def __init__(self, *, max_events: int, max_bytes: int, payload_size: Callable[[T], int]) -> None:
         super().__init__(maxsize=max_events)
         self._max_bytes = max_bytes
+        self._payload_size = payload_size
         self.queued_bytes = 0
 
-    def put_nowait(self, item: dict[str, object] | BaseException) -> None:
+    def put_nowait(self, item: T) -> None:
         # The byte budget is enforced against the projected total, so a queue
         # just under budget rejects an event that would carry it past, while a
         # zero-byte event (``end``/``error``/``cancelled`` or a failure object)
@@ -104,19 +114,24 @@ class _BoundedEventQueue(asyncio.Queue[dict[str, object] | BaseException]):
         # response is never discarded at the boundary. An event arriving at an
         # empty queue is always accepted (the SSE event size cap bounds it
         # separately) so a lone large chunk is never a failure.
-        size = _event_payload_size(item)
+        size = self._payload_size(item)
         if size and not self.empty() and self.queued_bytes + size > self._max_bytes:
             raise asyncio.QueueFull
         super().put_nowait(item)
 
-    def _put(self, item: dict[str, object] | BaseException) -> None:
+    def _put(self, item: T) -> None:
         super()._put(item)
-        self.queued_bytes += _event_payload_size(item)
+        self.queued_bytes += self._payload_size(item)
 
-    def _get(self) -> dict[str, object] | BaseException:
+    def _get(self) -> T:
         item = super()._get()
-        self.queued_bytes -= _event_payload_size(item)
+        self.queued_bytes -= self._payload_size(item)
         return item
+
+
+class _BoundedEventQueue(_BoundedPayloadQueue[dict[str, object] | BaseException]):
+    def __init__(self, *, max_events: int, max_bytes: int) -> None:
+        super().__init__(max_events=max_events, max_bytes=max_bytes, payload_size=_event_payload_size)
 
 
 def _new_stream_queue() -> _BoundedEventQueue:
@@ -145,6 +160,7 @@ class NativeEgressTransportError(NativeEgressError):
         failure_phase: str = "request",
         retryable_same_contract: bool = False,
         is_tls_verification_failure: bool = False,
+        is_dispatch_timeout: bool = False,
         status_code: int | None = None,
         headers: tuple[tuple[str, str], ...] = (),
         body: bytes | None = None,
@@ -153,6 +169,7 @@ class NativeEgressTransportError(NativeEgressError):
         self.failure_phase = failure_phase
         self.retryable_same_contract = retryable_same_contract
         self.is_tls_verification_failure = is_tls_verification_failure
+        self.is_dispatch_timeout = is_dispatch_timeout
         self.status_code = status_code
         self.headers = headers
         self.body = body
@@ -209,6 +226,27 @@ class NativeWebSocketMessage:
     event_type: str | None = None
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
+    close_frame_received: bool = False
+    payload_has_finite_numbers: bool | None = field(default=None, compare=False)
+
+
+def _websocket_message_payload_size(item: NativeWebSocketMessage | BaseException) -> int:
+    if isinstance(item, BaseException):
+        return 0
+    size = len(item.data) if item.data is not None else 0
+    if item.text is not None:
+        # Interpreted frames retain both the original JSON and its payload.
+        size += len(item.text.encode("utf-8")) * (2 if item.responses_interpreted else 1)
+    if item.close_reason is not None:
+        size += len(item.close_reason.encode("utf-8"))
+    if item.event_type is not None:
+        size += len(item.event_type.encode("utf-8"))
+    if item.routing is not None:
+        if item.routing.payload_response_id is not None:
+            size += len(item.routing.payload_response_id.encode("utf-8", errors="surrogatepass"))
+        if item.routing.sequence_number is not None:
+            size += len(str(item.routing.sequence_number))
+    return size
 
 
 class NativeEgressClient(Protocol):
@@ -441,6 +479,7 @@ class NativeEgressWebSocket:
         request_id: str,
         generation: int,
         events: asyncio.Queue[dict[str, object] | BaseException],
+        max_message_bytes: int,
     ) -> None:
         self.status = status
         self.raw_headers = headers
@@ -450,14 +489,23 @@ class NativeEgressWebSocket:
         self._request_id = request_id
         self._generation = generation
         self._events = events
-        self._messages: asyncio.Queue[NativeWebSocketMessage | BaseException] = asyncio.Queue(
-            maxsize=_NATIVE_WEBSOCKET_MESSAGE_QUEUE_LIMIT
+        self._max_message_bytes = max_message_bytes
+        # Relay processing can yield several times per frame. Use the same
+        # bounded burst budget as helper dispatch instead of failing at 64
+        # small deltas. Never await queue capacity here: the pump also owns
+        # command acknowledgments, which must progress with a stalled receiver.
+        self._messages = _BoundedPayloadQueue[NativeWebSocketMessage | BaseException](
+            max_events=_NATIVE_STREAM_QUEUE_LIMIT,
+            max_bytes=_NATIVE_STREAM_QUEUE_BYTES_LIMIT,
+            payload_size=_websocket_message_payload_size,
         )
         self._pending: dict[str, asyncio.Future[None]] = {}
         self._command_sequence = 0
         self._completed = False
         self._closing = False
         self._remote_closed = False
+        self._cancel_in_progress = False
+        self._send_unacknowledged = False
         self._terminal_failure: BaseException | None = None
         self._pump_task = asyncio.create_task(
             self._pump(),
@@ -465,11 +513,17 @@ class NativeEgressWebSocket:
         )
 
     async def send_text(self, text: str) -> None:
-        await self._send("websocket_send_text", text=text)
+        payload_bytes = len(text.encode("utf-8"))
+        await self._send(
+            "websocket_send_text",
+            timeout_seconds=_websocket_send_timeout_seconds(payload_bytes),
+            text=text,
+        )
 
     async def send_bytes(self, data: bytes) -> None:
         await self._send(
             "websocket_send_binary",
+            timeout_seconds=_websocket_send_timeout_seconds(len(data)),
             data=base64.b64encode(data).decode("ascii"),
         )
 
@@ -484,15 +538,48 @@ class NativeEgressWebSocket:
             raise item
         return item
 
+    async def _abort_transport(self, terminal_failure: BaseException | None = None) -> None:
+        """Cancel the helper-side WebSocket task and unregister its stream."""
+
+        self._closing = True
+        self._cancel_in_progress = True
+
+        async def abort_cleanup() -> None:
+            try:
+                if terminal_failure is not None:
+                    self._fail_pending(terminal_failure)
+                    if self._terminal_failure is None:
+                        self._queue_terminal(terminal_failure)
+                if not self._pump_task.done():
+                    self._pump_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._pump_task
+                await self._client._cancel_request(
+                    self._request_id,
+                    self._generation,
+                    self._events,
+                )
+            finally:
+                self._cancel_in_progress = False
+                self._finish()
+
+        cancellation = await _await_cleanup_deferring_cancellation(abort_cleanup())
+        if cancellation is not None:
+            raise cancellation
+
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self._completed or self._closing:
             return
         self._closing = True
+        if self._send_unacknowledged:
+            await self._abort_transport()
+            return
         try:
             try:
                 await self._send(
                     "websocket_close",
                     allow_closing=True,
+                    timeout_seconds=_NATIVE_CANCEL_TIMEOUT_SECONDS,
                     code=code,
                     reason=reason,
                 )
@@ -507,26 +594,10 @@ class NativeEgressWebSocket:
                 # though the connection already ended cleanly.
                 if self._remote_closed:
                     return
-                if not self._pump_task.done():
-                    self._pump_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._pump_task
-                await self._client._cancel_request(
-                    self._request_id,
-                    self._generation,
-                    self._events,
-                )
+                await self._abort_transport()
                 raise
             except BaseException:
-                if not self._pump_task.done():
-                    self._pump_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._pump_task
-                await self._client._cancel_request(
-                    self._request_id,
-                    self._generation,
-                    self._events,
-                )
+                await self._abort_transport()
                 raise
         finally:
             if not self._pump_task.done():
@@ -538,7 +609,14 @@ class NativeEgressWebSocket:
     def response_header(self, name: str) -> str | None:
         return self.headers.get(name)
 
-    async def _send(self, event_type: str, *, allow_closing: bool = False, **payload: object) -> None:
+    async def _send(
+        self,
+        event_type: str,
+        *,
+        allow_closing: bool = False,
+        timeout_seconds: float | None = None,
+        **payload: object,
+    ) -> None:
         if self._completed or (self._closing and not allow_closing):
             raise NativeEgressTransportError(
                 "native websocket is closed",
@@ -548,6 +626,7 @@ class NativeEgressWebSocket:
         command_id = f"{self._request_id}:{self._command_sequence}"
         future = asyncio.get_running_loop().create_future()
         self._pending[command_id] = future
+        effective_timeout = _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         try:
             await self._client._send_command(
                 self._process,
@@ -561,18 +640,29 @@ class NativeEgressWebSocket:
             )
             await asyncio.wait_for(
                 asyncio.shield(future),
-                timeout=_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS,
+                timeout=effective_timeout,
             )
         except TimeoutError as exc:
-            raise NativeEgressTransportError(
+            error = NativeEgressTransportError(
                 "native websocket send acknowledgement timed out",
                 failure_phase="websocket_send",
-            ) from exc
+            )
+            self._pending.pop(command_id, None)
+            if not allow_closing:
+                self._send_unacknowledged = True
+                await self._abort_transport(error)
+            raise error from exc
+        except asyncio.CancelledError:
+            if not allow_closing and not future.done():
+                self._send_unacknowledged = True
+            raise
         finally:
             self._pending.pop(command_id, None)
 
     async def _pump(self) -> None:
         terminal_failure: BaseException | None = None
+        fragment_type: str | None = None
+        fragments = bytearray()
         try:
             while True:
                 item = await self._events.get()
@@ -588,11 +678,55 @@ class NativeEgressWebSocket:
                     if future is not None and not future.done():
                         future.set_result(None)
                     continue
-                if event_type == "websocket_text":
-                    text = item.get("text")
-                    if not isinstance(text, str):
-                        raise NativeEgressProtocolError("native websocket text event is invalid")
-                    self._queue_message(NativeWebSocketMessage(kind="text", text=text))
+                if event_type == "websocket_error":
+                    fragments.clear()
+                    fragment_type = None
+                    terminal_failure = _websocket_error_from_event(item)
+                    return
+                if event_type == "cancelled":
+                    fragments.clear()
+                    fragment_type = None
+                    terminal_failure = NativeEgressTransportError(
+                        "native websocket was cancelled",
+                        failure_phase="cancelled",
+                    )
+                    return
+                if fragment_type is not None and event_type != fragment_type:
+                    if event_type == "websocket_close" and self._closing:
+                        fragments.clear()
+                        fragment_type = None
+                    else:
+                        raise NativeEgressProtocolError("native websocket message fragments were interrupted")
+                if event_type in ("websocket_text", "websocket_binary"):
+                    is_text = event_type == "websocket_text"
+                    payload = item.get("text" if is_text else "data")
+                    more = item.get("more", False)
+                    if not isinstance(payload, str) or not isinstance(more, bool):
+                        raise NativeEgressProtocolError("native websocket data event is invalid")
+                    if is_text and fragment_type is None and not more:
+                        self._queue_message(NativeWebSocketMessage(kind="text", text=payload))
+                        continue
+                    try:
+                        data = payload.encode("utf-8") if is_text else base64.b64decode(payload, validate=True)
+                    except ValueError as exc:
+                        raise NativeEgressProtocolError("native websocket data event has invalid encoding") from exc
+                    if len(fragments) + len(data) > self._max_message_bytes:
+                        raise NativeEgressProtocolError("native websocket fragments exceed the receive limit")
+                    if more:
+                        if not data:
+                            raise NativeEgressProtocolError("native websocket fragment is empty")
+                        fragment_type = "websocket_text" if is_text else "websocket_binary"
+                        fragments.extend(data)
+                        continue
+                    if fragment_type is not None:
+                        fragments.extend(data)
+                        data = bytes(fragments)
+                        fragments = bytearray()
+                        fragment_type = None
+                    if is_text:
+                        self._queue_message(NativeWebSocketMessage(kind="text", text=data.decode("utf-8")))
+                    else:
+                        self._queue_message(NativeWebSocketMessage(kind="binary", data=data))
                     continue
                 if event_type == "websocket_responses_text":
                     text = item.get("text")
@@ -600,6 +734,7 @@ class NativeEgressWebSocket:
                     payload = item.get("payload")
                     response_id = item.get("payload_response_id")
                     sequence = item.get("sequence_number")
+                    payload_has_finite_numbers = item.get("payload_has_finite_numbers")
                     if (
                         not isinstance(text, str)
                         or "event_type" not in item
@@ -609,6 +744,7 @@ class NativeEgressWebSocket:
                         or (response_id is not None and not isinstance(response_id, str))
                         or "sequence_number" not in item
                         or (sequence is not None and type(sequence) is not int)
+                        or (payload_has_finite_numbers is not None and type(payload_has_finite_numbers) is not bool)
                     ):
                         raise NativeEgressProtocolError("native Responses websocket event is invalid")
                     self._queue_message(
@@ -619,46 +755,32 @@ class NativeEgressWebSocket:
                             event_type=kind,
                             payload=cast(dict[str, JsonValue], payload),
                             routing=NativeWebSocketRoutingMetadata(response_id, sequence),
+                            payload_has_finite_numbers=payload_has_finite_numbers,
                         )
                     )
-                    continue
-                if event_type == "websocket_binary":
-                    encoded = item.get("data")
-                    if not isinstance(encoded, str):
-                        raise NativeEgressProtocolError("native websocket binary event is invalid")
-                    try:
-                        data = base64.b64decode(encoded, validate=True)
-                    except ValueError as exc:
-                        raise NativeEgressProtocolError("native websocket binary event is not base64") from exc
-                    self._queue_message(NativeWebSocketMessage(kind="binary", data=data))
                     continue
                 if event_type == "websocket_close":
                     code = item.get("code")
                     reason = item.get("reason")
+                    close_frame_received = item.get("close_frame_received")
                     if code is not None and not isinstance(code, int):
                         raise NativeEgressProtocolError("native websocket close code is invalid")
                     if reason is not None and not isinstance(reason, str):
                         raise NativeEgressProtocolError("native websocket close reason is invalid")
+                    if not isinstance(close_frame_received, bool):
+                        raise NativeEgressProtocolError("native websocket close frame provenance is invalid")
                     self._remote_closed = True
                     self._queue_message(
                         NativeWebSocketMessage(
                             kind="close",
                             close_code=code,
                             close_reason=reason,
+                            close_frame_received=close_frame_received,
                         )
                     )
                     terminal_failure = NativeEgressTransportError(
                         "native websocket closed",
                         failure_phase="websocket_receive",
-                    )
-                    return
-                if event_type == "websocket_error":
-                    terminal_failure = _websocket_error_from_event(item)
-                    return
-                if event_type == "cancelled":
-                    terminal_failure = NativeEgressTransportError(
-                        "native websocket was cancelled",
-                        failure_phase="cancelled",
                     )
                     return
                 raise NativeEgressProtocolError(f"unexpected native websocket event: {event_type!r}")
@@ -676,6 +798,8 @@ class NativeEgressWebSocket:
                 self._events,
             )
         finally:
+            fragments.clear()
+            fragment_type = None
             if terminal_failure is None and not self._closing:
                 terminal_failure = NativeEgressTransportError(
                     "native websocket closed",
@@ -683,8 +807,10 @@ class NativeEgressWebSocket:
                 )
             if terminal_failure is not None:
                 self._fail_pending(terminal_failure)
-                self._queue_terminal(terminal_failure)
-            self._finish()
+                if self._terminal_failure is None:
+                    self._queue_terminal(terminal_failure)
+            if not self._cancel_in_progress:
+                self._finish()
 
     def _queue_message(self, message: NativeWebSocketMessage) -> None:
         try:
@@ -907,6 +1033,7 @@ class SubprocessNativeEgressClient:
                     ),
                     "proxy_url": request.proxy_url,
                     "interpret_responses": request.interpret_responses,
+                    "ipc_fragments": True,
                 },
             )
             item = await asyncio.wait_for(events.get(), timeout=request.connect_timeout_seconds)
@@ -940,6 +1067,7 @@ class SubprocessNativeEgressClient:
             request_id=request_id,
             generation=generation,
             events=events,
+            max_message_bytes=request.max_message_bytes,
         )
 
     async def aclose(self) -> None:
@@ -1048,17 +1176,34 @@ class SubprocessNativeEgressClient:
         generation: int,
         command: Mapping[str, object],
     ) -> None:
-        async with self._write_lock:
-            if process is not self._process or generation != self._generation or process.returncode is not None:
-                raise NativeEgressTransportError("native helper exited before command dispatch")
-            stdin = process.stdin
-            if stdin is None:
-                raise NativeEgressTransportError("native helper stdin is unavailable")
-            try:
-                stdin.write(json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n")
+        write_started = False
+        try:
+            async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS), self._write_lock:
+                if process is not self._process or generation != self._generation or process.returncode is not None:
+                    raise NativeEgressTransportError("native helper exited before command dispatch")
+                stdin = process.stdin
+                if stdin is None:
+                    raise NativeEgressTransportError("native helper stdin is unavailable")
+                encoded = json.dumps(command, separators=(",", ":")).encode("utf-8") + b"\n"
+                write_started = True
+                stdin.write(encoded)
                 await stdin.drain()
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise NativeEgressTransportError("native helper closed during command dispatch") from exc
+        except TimeoutError as exc:
+            failure = NativeEgressTransportError(
+                "native helper command dispatch timed out",
+                failure_phase="helper_write",
+                retryable_same_contract=False,
+                is_dispatch_timeout=True,
+            )
+            if write_started:
+                # The old helper may still consume queued commands. Retire its
+                # generation without replaying any in-flight operation.
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                self._fail_generation(generation, failure)
+            raise failure from exc
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise NativeEgressTransportError("native helper closed during command dispatch") from exc
 
     async def _read_process(self, process: asyncio.subprocess.Process, generation: int) -> None:
         stdout = process.stdout
@@ -1123,25 +1268,28 @@ class SubprocessNativeEgressClient:
         if state != (generation, events):
             return
         process = self._process
-        if process is not None and generation == self._generation and process.returncode is None:
-            try:
-                await self._send_command(
-                    process,
-                    generation,
-                    {"type": "cancel", "request_id": request_id},
-                )
-                while True:
-                    item = await asyncio.wait_for(events.get(), timeout=_NATIVE_CANCEL_TIMEOUT_SECONDS)
-                    if isinstance(item, BaseException) or item.get("type") in {
-                        "cancelled",
-                        "end",
-                        "error",
-                        "sse_event_too_large",
-                    }:
-                        break
-            except (TimeoutError, NativeEgressError):
-                pass
-        self._finish_request(request_id, generation, events)
+        try:
+            if process is not None and generation == self._generation and process.returncode is None:
+                try:
+                    await self._send_command(
+                        process,
+                        generation,
+                        {"type": "cancel", "request_id": request_id},
+                    )
+                    async with asyncio.timeout(_NATIVE_CANCEL_TIMEOUT_SECONDS):
+                        while True:
+                            item = await events.get()
+                            if isinstance(item, BaseException) or item.get("type") in {
+                                "cancelled",
+                                "end",
+                                "error",
+                                "sse_event_too_large",
+                            }:
+                                break
+                except (TimeoutError, NativeEgressError):
+                    pass
+        finally:
+            self._finish_request(request_id, generation, events)
 
     async def _cancel_orphaned_request(
         self,
@@ -1249,7 +1397,7 @@ def _transport_error_from_event(event: Mapping[str, object]) -> NativeEgressTran
     )
 
 
-def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressTransportError:
+def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressError:
     message = event.get("message")
     failure_phase = event.get("failure_phase")
     retryable_same_contract = event.get("retryable_same_contract")
@@ -1266,6 +1414,8 @@ def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressTran
             body = base64.b64decode(encoded_body, validate=True)
         except ValueError as exc:
             raise NativeEgressProtocolError("native websocket error body is not base64") from exc
+    if failure_phase == "protocol":
+        return NativeEgressProtocolError(message if isinstance(message, str) else "native websocket protocol failed")
     return NativeEgressTransportError(
         message if isinstance(message, str) else "native websocket failed",
         failure_phase=failure_phase if isinstance(failure_phase, str) else "websocket",
@@ -1279,17 +1429,49 @@ def _websocket_error_from_event(event: Mapping[str, object]) -> NativeEgressTran
     )
 
 
+_NON_FINITE_JSON_CONSTANTS = {
+    "NaN": math.nan,
+    "Infinity": math.inf,
+    "-Infinity": -math.inf,
+}
+
+
 async def _read_event(stdout: asyncio.StreamReader) -> dict[str, object]:
     line = await stdout.readline()
     if not line:
         raise NativeEgressProtocolError("native helper closed its stream unexpectedly")
+    non_finite_number = False
     try:
-        value = json.loads(line)
+        if b'"websocket_responses_text"' in line:
+            # Inspect every float token before duplicate keys collapse while
+            # leaving other IPC event types on the unhooked fast path.
+            def _track_float(raw: str) -> float:
+                nonlocal non_finite_number
+                parsed = float(raw)
+                if not math.isfinite(parsed):
+                    non_finite_number = True
+                return parsed
+
+            def _track_constant(raw: str) -> float:
+                nonlocal non_finite_number
+                non_finite_number = True
+                return _NON_FINITE_JSON_CONSTANTS[raw]
+
+            value = json.loads(
+                line,
+                parse_float=_track_float,
+                parse_constant=_track_constant,
+            )
+        else:
+            value = json.loads(line)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise NativeEgressProtocolError("native helper emitted invalid JSON") from exc
     if not isinstance(value, dict):
         raise NativeEgressProtocolError("native helper event must be a JSON object")
-    return cast(dict[str, object], value)
+    result = cast(dict[str, object], value)
+    if result.get("type") == "websocket_responses_text":
+        result["payload_has_finite_numbers"] = not non_finite_number
+    return result
 
 
 async def _stop_process(process: asyncio.subprocess.Process) -> None:

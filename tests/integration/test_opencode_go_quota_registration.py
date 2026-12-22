@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.integration.route_inventory import iter_routes
+
 pytestmark = pytest.mark.integration
 
 _QUOTA_ROUTE = "/api/opencode-go/quota"
@@ -84,7 +86,7 @@ def test_quota_route_is_mounted_behind_the_dashboard_session(app_instance):
 
     from app.core.auth.dependencies import set_dashboard_error_format, validate_dashboard_session
 
-    route = next(r for r in app_instance.routes if getattr(r, "path", None) == _QUOTA_ROUTE)
+    route = next(r for r in iter_routes(app_instance) if r.path == _QUOTA_ROUTE)
     dependency_calls = {dependency.call for dependency in route.dependant.dependencies}
 
     assert validate_dashboard_session in dependency_calls

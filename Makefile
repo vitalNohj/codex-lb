@@ -4,11 +4,21 @@ INTEGRATION_CORE_SHARD_COUNT := 3
 POSTGRES_PYTEST_TARGETS := \
 	tests/integration/test_affinity_invite_migration.py \
 	tests/integration/test_affinity_identity_migration.py \
+	tests/integration/test_codex_context_pool.py \
+	tests/integration/test_codex_context_dispatch_cost.py \
+	tests/integration/test_codex_context_fork.py \
+	tests/integration/test_migrations.py::test_codex_context_migration_preserves_rows_and_round_trips \
+	tests/integration/test_migrations.py::test_astra_notes_key_migration_defaults_and_round_trip \
+	tests/integration/test_migrations.py::test_codex_context_migration_rejects_unowned_tables_without_changes \
 	tests/integration/test_cost_backfill.py \
+	tests/integration/test_api_key_credits.py \
 	tests/integration/test_atomic_quota_warmup_claims.py \
+	tests/integration/test_live_reset_warmup.py \
+	tests/integration/test_retry_circuit_scheduled_purge.py \
 	tests/integration/test_report_rollup.py \
 	tests/integration/test_reports_performance_api.py \
 	tests/integration/test_migrations.py::test_postgresql_migration_contract_policy_and_drift_match \
+	tests/integration/test_migrations.py::test_accounts_email_lower_index_migration_repairs_invalid_leftover_postgresql \
 	tests/integration/test_migrations.py::test_postgresql_upgrade_head_from_empty_database \
 	tests/integration/test_migrations.py::test_postgresql_startup_migration_auto_remap_legacy_head \
 	tests/integration/test_auth_provider_abstraction.py \
@@ -31,6 +41,7 @@ POSTGRES_PYTEST_TARGETS := \
 	tests/integration/test_request_usage_time_rollup.py \
 	tests/integration/test_request_usage_rollup_parity.py \
 	tests/integration/test_conversation_presence_union.py \
+	tests/integration/test_dashboard_request_activity.py \
 	tests/integration/test_migrations.py::test_request_usage_time_rollups_migration_upgrade_and_downgrade \
 	tests/integration/test_migrations.py::test_conversation_presence_rollup_migration_upgrade_and_downgrade \
 	tests/integration/test_data_retention.py \
@@ -210,7 +221,7 @@ package: frontend-build
 	uv sync --frozen --no-dev
 	uv run python -c "import app; import app.main; print('import ok')"
 	rm -rf build dist *.egg-info
-	uvx --from build==1.3.0 python -m build
+	uvx --from build==1.6.1 python -m build
 	uv run python scripts/verify-wheel-assets.py
 
 .PHONY: docker
@@ -262,7 +273,7 @@ helm-kubeconform:
 helm-check: helm-lint helm-template helm-kubeconform
 
 helm-smoke-kind:
-	kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.0 --wait 120s
+	kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.8 --wait 120s
 	docker build -t ghcr.io/soju06/codex-lb:ci .
 	kind load docker-image ghcr.io/soju06/codex-lb:ci --name codex-lb-smoke
 	KUBE_CONTEXT=kind-codex-lb-smoke IMAGE_REGISTRY=ghcr.io IMAGE_REPOSITORY=soju06/codex-lb IMAGE_TAG=ci ./scripts/helm-kind-smoke.sh bundled

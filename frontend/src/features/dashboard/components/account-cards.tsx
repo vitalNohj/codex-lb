@@ -17,6 +17,7 @@ const ACCOUNT_CARD_ROW_GAP_REM = 1;
 
 export type AccountCardsProps = {
   accounts: AccountSummary[];
+  expanded?: boolean;
   readOnly?: boolean;
   onAction?: AccountCardProps["onAction"];
   /**
@@ -26,7 +27,7 @@ export type AccountCardsProps = {
   fluidColumns?: boolean;
 };
 
-export function AccountCards({ accounts, readOnly = false, onAction, fluidColumns = false }: AccountCardsProps) {
+export function AccountCards({ accounts, expanded = false, readOnly = false, onAction, fluidColumns = false }: AccountCardsProps) {
   const { t } = useTranslation();
 
   if (accounts.length === 0) {
@@ -49,12 +50,13 @@ export function AccountCards({ accounts, readOnly = false, onAction, fluidColumn
       data-testid="dashboard-account-cards"
       {...{ [RESIZABLE_PANEL_TARGET_ATTR]: "" }}
       className={cn(
-        "grid gap-4 overflow-y-auto pr-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        "grid gap-4 pr-1",
+        expanded ? "content-start" : "overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         fluidColumns ? "grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))]" : "sm:grid-cols-2 lg:grid-cols-3",
       )}
       // `--panel-height` is set by the surrounding ResizablePanel once the
       // operator has dragged the grip; until then the two-row default applies.
-      style={{
+      style={expanded ? undefined : {
         maxHeight: `var(--panel-height, calc(${ACCOUNT_CARD_VISIBLE_ROWS} * ${ACCOUNT_CARD_ROW_HEIGHT_REM}rem + ${(ACCOUNT_CARD_VISIBLE_ROWS - 1) * ACCOUNT_CARD_ROW_GAP_REM}rem))`,
       }}
     >

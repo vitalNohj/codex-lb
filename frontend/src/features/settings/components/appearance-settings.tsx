@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 
 import { Switch } from "@/components/ui/switch";
 import { useAccountQuotaDisplayStore, type AccountQuotaDisplayPreference } from "@/hooks/use-account-quota-display";
-import { useDashboardPreferencesStore } from "@/hooks/use-dashboard-preferences";
+import { useDashboardPreferencesStore, type DashboardDisplayMode } from "@/hooks/use-dashboard-preferences";
 import { useThemeStore, type ThemePreference } from "@/hooks/use-theme";
 import { useTimeFormatStore, type TimeFormatPreference } from "@/hooks/use-time-format";
 import { useDateDisplayFormatStore, type DateDisplayFormat } from "@/hooks/use-date-format";
@@ -29,6 +29,17 @@ const TIME_FORMAT_OPTIONS: { value: TimeFormatPreference; labelKey: string }[] =
 const DATE_FORMAT_OPTIONS: { value: DateDisplayFormat; labelKey: string }[] = [
   { value: "default", labelKey: "settings.appearance.dateFormat.default" },
   { value: "iso8601", labelKey: "settings.appearance.dateFormat.iso8601" },
+];
+
+const DASHBOARD_DISPLAY_MODE_OPTIONS: { value: DashboardDisplayMode; labelKey: string }[] = [
+  {
+    value: "weeklyPace",
+    labelKey: "settings.appearance.dashboardDisplay.weeklyPace",
+  },
+  {
+    value: "requestHeatmap",
+    labelKey: "settings.appearance.dashboardDisplay.requestHeatmap",
+  },
 ];
 
 const QUOTA_DISPLAY_OPTIONS: {
@@ -65,6 +76,8 @@ export function AppearanceSettings() {
   const setAccountBurnrateEnabled = useDashboardPreferencesStore((s) => s.setAccountBurnrateEnabled);
   const dateDisplayFormat = useDateDisplayFormatStore((s) => s.dateDisplayFormat);
   const setDateDisplayFormat = useDateDisplayFormatStore((s) => s.setDateDisplayFormat);
+  const dashboardDisplayMode = useDashboardPreferencesStore((s) => s.dashboardDisplayMode);
+  const setDashboardDisplayMode = useDashboardPreferencesStore((s) => s.setDashboardDisplayMode);
 
   return (
     <SettingsSection>
@@ -146,6 +159,25 @@ export function AppearanceSettings() {
                   title={t(descriptionKey)}
                   onClick={() => setQuotaDisplay(value)}
                   className={cn(SEGMENT_BUTTON, quotaDisplay === value ? SEGMENT_ACTIVE : SEGMENT_IDLE)}
+                >
+                  <span className="block">{t(labelKey)}</span>
+                </button>
+              ))}
+            </div>
+          </SettingsRow>
+
+          <SettingsRow
+            label={t("settings.appearance.dashboardDisplay.label")}
+            description={t("settings.appearance.dashboardDisplay.description")}
+          >
+            <div className={SEGMENT_GROUP}>
+              {DASHBOARD_DISPLAY_MODE_OPTIONS.map(({ value, labelKey }) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={dashboardDisplayMode === value}
+                  onClick={() => setDashboardDisplayMode(value)}
+                  className={cn(SEGMENT_BUTTON, dashboardDisplayMode === value ? SEGMENT_ACTIVE : SEGMENT_IDLE)}
                 >
                   <span className="block">{t(labelKey)}</span>
                 </button>

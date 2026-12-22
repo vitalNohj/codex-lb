@@ -146,3 +146,21 @@ def previous_response_owner_unavailable_failed_event(
         error_type=CONTINUITY_OWNER_UNAVAILABLE_ERROR_TYPE,
         response_id=response_id,
     )
+
+
+NO_UPSTREAM_ATTEMPT_HEADER = "X-Codex-LB-No-Upstream-Attempt"
+
+
+class UnattemptedSelectorError(ProxyResponseError):
+    """Local selector refusal with proof that this whole stream never entered an upstream attempt."""
+
+
+class UnattemptedSelectorEvent(str):
+    """The same trusted provenance on an existing SSE terminal, without changing its wire body."""
+
+
+def unattempted_selector_headers(value: ProxyResponseError | str) -> dict[str, str]:
+    """Only local types carry proof; upstream/client headers, payloads and error strings never do."""
+    if isinstance(value, (UnattemptedSelectorError, UnattemptedSelectorEvent)):
+        return {NO_UPSTREAM_ATTEMPT_HEADER: "1"}
+    return {}

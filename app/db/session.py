@@ -6,7 +6,7 @@ import logging
 import os
 import sqlite3
 import time
-import weakref
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from enum import StrEnum
 from pathlib import Path
@@ -23,6 +23,7 @@ from sqlalchemy.util.concurrency import await_only
 
 from app.core.config.settings import get_settings
 from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
+from app.db.sqlite_connection import FinalizingSQLiteConnection
 from app.db.sqlite_utils import (
     IntegrityCheck,
     SqliteFileIdentity,
@@ -36,7 +37,8 @@ from app.db.sqlite_utils import (
     normalize_sqlite_url,
     read_sqlite_runstate_record,
     release_sqlite_runstate_lock,
-    sqlite_db_path_from_url,
+    sqlalchemy_sqlite_url,
+    sqlite_engine_db_path,
     sqlite_url_is_memory,
     write_sqlite_runstate,
 )
@@ -193,65 +195,6 @@ def _create_postgres_async_engine(url: str, *, role: _PostgresPooledEngineRole) 
     )
 
 
-class _CursorClosingSQLiteConnection(sqlite3.Connection):
-    """A sqlite3 connection whose ``close()`` first finalizes its open cursors.
-
-    ``sqlite3.Connection.close()`` does not finalize statements still held by
-    live cursors. A write statement that was stepped but never run to
-    completion, such as ``UPDATE ... RETURNING`` whose rows were not fetched,
-    keeps its write transaction, and with it SQLite's single writer slot,
-    until the cursor object is garbage-collected. The SQLAlchemy aiosqlite
-    adapter leaves exactly such a cursor behind when a task is cancelled
-    between ``execute`` and ``fetchall``: the connection is closed, but the
-    cursor sits in a reference cycle through the ``CancelledError``
-    traceback. Every other writer then fails with "database is locked"
-    after the busy timeout, until a cyclic GC pass happens to collect it.
-
-    Closing the cursors here releases the lock when the connection closes.
-    The SQLAlchemy adapter creates its cursors through ``cursor()``. The
-    ``execute`` shortcuts (used by aiosqlite's own ``Connection.execute``)
-    would create theirs in C, bypassing ``cursor()``, so they are routed
-    through it too.
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._open_cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
-
-    def cursor(self, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
-        cursor = super().cursor(*args, **kwargs)
-        self._open_cursors.add(cursor)
-        return cursor
-
-    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
-        return self.cursor().execute(sql, parameters)
-
-    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
-        return self.cursor().executemany(sql, parameters)
-
-    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
-        return self.cursor().executescript(sql_script)
-
-    def finalize_open_cursors(self) -> None:
-        """Release unfinished statements without closing the connection.
-
-        A pooled connection is reset and checked in instead of closed. An
-        unfinished ``UPDATE ... RETURNING`` keeps SQLite's writer slot until
-        its cursor is finalized, so checkin has to do the same work ``close``
-        does.
-        """
-        for cursor in list(self._open_cursors):
-            try:
-                cursor.close()
-            except sqlite3.Error:
-                pass
-            self._open_cursors.discard(cursor)
-
-    def close(self) -> None:
-        self.finalize_open_cursors()
-        super().close()
-
-
 # Idle file-SQLite connections each engine keeps for reuse. Opening a
 # connection costs a file open plus the PRAGMA round trips, so the hot path
 # reuses one of these. Checkout never waits: when all of them are in use the
@@ -280,7 +223,7 @@ def _raw_sqlite_connection(dbapi_connection: object) -> sqlite3.Connection | Non
 def _finalize_open_sqlite_cursors(dbapi_connection: object) -> None:
     """Finalize cursors on the aiosqlite worker before the pool rolls back."""
     raw = _raw_sqlite_connection(dbapi_connection)
-    if not isinstance(raw, _CursorClosingSQLiteConnection):
+    if not isinstance(raw, FinalizingSQLiteConnection):
         return
     adapted = getattr(dbapi_connection, "_connection", None)
     tx = getattr(adapted, "_tx", None)
@@ -328,13 +271,14 @@ class _FileSQLiteQueuePool(AsyncAdaptedQueuePool):
 
 
 def _sqlite_file_async_engine_kwargs() -> dict[str, object]:
+    """Use pooled file connections that finalize retained cursors on checkin and teardown."""
     return {
         "poolclass": _FileSQLiteQueuePool,
         "pool_size": _SQLITE_FILE_POOL_SIZE,
         "max_overflow": _SQLITE_FILE_POOL_UNBOUNDED_OVERFLOW,
         "connect_args": {
             "timeout": _SQLITE_BUSY_TIMEOUT_SECONDS,
-            "factory": _CursorClosingSQLiteConnection,
+            "factory": FinalizingSQLiteConnection,
         },
     }
 
@@ -574,13 +518,13 @@ def _create_main_engine(url: str) -> AsyncEngine:
     is_sqlite_memory = _is_sqlite_memory_url(url)
     if is_sqlite_memory:
         main_engine = create_async_engine(
-            url,
+            sqlalchemy_sqlite_url(url),
             echo=False,
             connect_args={"timeout": _SQLITE_BUSY_TIMEOUT_SECONDS},
         )
     else:
         main_engine = create_async_engine(
-            url,
+            sqlalchemy_sqlite_url(url),
             echo=False,
             **_sqlite_file_async_engine_kwargs(),
         )
@@ -606,7 +550,7 @@ class _SqliteBackupCreator(Protocol):
 
 
 def _ensure_sqlite_dir(url: str) -> None:
-    sqlite_path = sqlite_db_path_from_url(url)
+    sqlite_path = sqlite_engine_db_path(url)
     if sqlite_path is None:
         return
 
@@ -717,7 +661,7 @@ def mark_sqlite_shutdown_clean() -> None:
     scan, which is what keeps an operator restart from paying a whole-file read
     that grows with the store.
     """
-    sqlite_path = sqlite_db_path_from_url(normalize_sqlite_url(_settings.database_url))
+    sqlite_path = sqlite_engine_db_path(_settings.database_url)
     if sqlite_path is None:
         return
     if _sqlite_lifetime_lock is None or _sqlite_lifetime_lock_path != sqlite_path:
@@ -1205,7 +1149,7 @@ def init_background_db(url: str | None = None) -> None:
             _background_session_factory = SessionLocal
             return
         _background_engine = create_async_engine(
-            db_url,
+            sqlalchemy_sqlite_url(db_url),
             echo=False,
             **_sqlite_file_async_engine_kwargs(),
         )
@@ -1219,13 +1163,19 @@ def init_background_db(url: str | None = None) -> None:
     _background_session_factory = async_sessionmaker(_background_engine, expire_on_commit=False, class_=AsyncSession)
 
 
+def get_background_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the isolated background factory, falling back before initialization."""
+
+    return _background_session_factory or SessionLocal
+
+
 @asynccontextmanager
-async def get_background_session() -> AsyncIterator[AsyncSession]:
+async def get_background_session() -> AsyncGenerator[AsyncSession]:
     """Session provider for background tasks, schedulers, and auth dependencies.
 
     Uses the separate background pool if initialized, otherwise falls back to main pool.
     """
-    factory = _background_session_factory or SessionLocal
+    factory = get_background_session_factory()
     session = factory()
     try:
         yield session
@@ -1270,7 +1220,7 @@ async def relax_commit_durability(session: AsyncSession) -> None:
 
 
 @asynccontextmanager
-async def sqlite_writer_section() -> AsyncIterator[None]:
+async def sqlite_writer_section() -> AsyncGenerator[None]:
     """Serialize local SQLite write transactions without throttling upstream work.
 
     The lock covers the write transaction inside the section and nothing
@@ -1303,7 +1253,7 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 async def _init_db() -> None:
     database_url = normalize_sqlite_url(_settings.database_url)
     _ensure_sqlite_dir(database_url)
-    sqlite_path = sqlite_db_path_from_url(database_url)
+    sqlite_path = sqlite_engine_db_path(database_url)
     if sqlite_path is not None:
         # Read the prior transition first, then fence this process as RUNNING
         # before deciding whether a prior CLEAN record permits skipping the
@@ -1397,12 +1347,14 @@ async def _init_db() -> None:
         if migration_state.needs_upgrade:
             current_revision = migration_state.current_revision or "none"
             if migration_state.is_ahead:
+                from app.db.migrate import schema_ahead_recovery_hint
+
                 unknown_revisions = ",".join(migration_state.unknown_revisions)
                 message = (
                     "Startup database migration is disabled and database schema revision(s) "
                     f"{unknown_revisions} are not known to this build (head={migration_state.head_revision}). "
-                    "The schema was likely migrated by a newer version; deploy a matching or newer image, "
-                    "or run an Alembic downgrade to a revision this build knows."
+                    "The schema was likely migrated by a newer version. "
+                    f"{schema_ahead_recovery_hint()}"
                 )
             else:
                 message = (
@@ -1465,7 +1417,7 @@ async def init_db() -> None:
     """Initialize the database while fencing one process onto file SQLite."""
     database_url = normalize_sqlite_url(_settings.database_url)
     _ensure_sqlite_dir(database_url)
-    sqlite_path = sqlite_db_path_from_url(database_url)
+    sqlite_path = sqlite_engine_db_path(database_url)
     if sqlite_path is None:
         _release_sqlite_lifetime_lock()
         await _init_db()

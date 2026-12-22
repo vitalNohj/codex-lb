@@ -438,6 +438,130 @@
         "priority_long_context_cache_write_input_per_1m": 50,
         "flex_cache_write_input_per_1m": 6.25,
         "flex_long_context_cache_write_input_per_1m": 12.5
+      },
+      "codex": {
+        "slug": "gpt-6-astra",
+        "display_name": "GPT-6-Astra",
+        "description": "Frontier intelligence for the most demanding work.",
+        "context_window": 272000,
+        "input_modalities": [
+          "text",
+          "image"
+        ],
+        "supported_reasoning_levels": [
+          {
+            "effort": "low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          {
+            "effort": "medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          {
+            "effort": "high",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          {
+            "effort": "xhigh",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          {
+            "effort": "max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          {
+            "effort": "ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        ],
+        "default_reasoning_level": "low",
+        "supports_reasoning_summaries": true,
+        "support_verbosity": true,
+        "default_verbosity": "low",
+        "prefer_websockets": true,
+        "supports_parallel_tool_calls": true,
+        "supported_in_api": true,
+        "minimal_client_version": "0.153.0",
+        "priority": 1,
+        "available_in_plans": [
+          "business",
+          "edu",
+          "edu_plus",
+          "edu_pro",
+          "education",
+          "ent26",
+          "enterprise",
+          "enterprise_cbp_automation",
+          "enterprise_cbp_trial",
+          "enterprise_cbp_usage_based",
+          "finserv",
+          "free",
+          "free_workspace",
+          "go",
+          "hc",
+          "k12",
+          "plus",
+          "pro",
+          "prolite",
+          "promax",
+          "quorum",
+          "sci",
+          "self_serve_business_prolite",
+          "self_serve_business_usage_based",
+          "team"
+        ],
+        "base_instructions": "",
+        "source_kind": "subscription",
+        "source_id": null,
+        "raw": {
+          "shell_type": "shell_command",
+          "visibility": "list",
+          "availability_nux": null,
+          "max_context_window": 872000,
+          "truncation_policy": {
+            "mode": "tokens",
+            "limit": 10000
+          },
+          "experimental_supported_tools": [
+            "send_user_message_async",
+            "clock"
+          ],
+          "apply_patch_tool_type": "freeform",
+          "web_search_tool_type": "text_and_image",
+          "supports_image_detail_original": true,
+          "tool_mode": "code_mode_only",
+          "multi_agent_version": "v2",
+          "multi_agent_reasoning_effort": "xhigh",
+          "use_responses_lite": true,
+          "supports_reasoning_effort_updates": true,
+          "supports_experimental_context": false,
+          "guardian": null,
+          "include_skills_usage_instructions": false,
+          "include_apps_usage_instructions": false,
+          "include_plugin_usage_instructions": false,
+          "node_repl_auto_review_required": true,
+          "node_repl_disabled": false,
+          "requires_sandboxed_review": false,
+          "auto_review_model_override": null,
+          "model_specialty": null,
+          "auto_compact_token_limit": null,
+          "comp_hash": "3000",
+          "default_reasoning_summary": "none",
+          "upgrade": null,
+          "supports_search_tool": true,
+          "default_service_tier": null,
+          "service_tiers": [
+            {
+              "id": "priority",
+              "name": "Fast",
+              "description": "2x speed, increased usage"
+            }
+          ],
+          "additional_speed_tiers": [
+            "fast"
+          ],
+          "supports_reasoning_summary_parameter": true
+        }
       }
     },
     "gpt-6-sol": {
@@ -523,7 +647,15 @@
         "batch_long_context_cached_input_per_1m": 0.1,
         "batch_long_context_cache_write_input_per_1m": 2.5,
         "batch_long_context_cache_write_input_12h_per_1m": 5,
-        "batch_long_context_output_per_1m": 7.5
+        "batch_long_context_output_per_1m": 7.5,
+        "ultrafast_input_per_1m": 6,
+        "ultrafast_output_per_1m": 30,
+        "ultrafast_cached_input_per_1m": 0.3,
+        "ultrafast_long_context_input_per_1m": 12,
+        "ultrafast_long_context_output_per_1m": 45,
+        "ultrafast_long_context_cached_input_per_1m": 0.6,
+        "ultrafast_cache_write_input_per_1m": 7.5,
+        "ultrafast_long_context_cache_write_input_per_1m": 15
       }
     },
     "gpt-6.2-astra": {
@@ -578,7 +710,15 @@
         "batch_long_context_cached_input_per_1m": 0.4,
         "batch_long_context_cache_write_input_per_1m": 10,
         "batch_long_context_cache_write_input_12h_per_1m": 20,
-        "batch_long_context_output_per_1m": 30
+        "batch_long_context_output_per_1m": 30,
+        "ultrafast_input_per_1m": 24,
+        "ultrafast_output_per_1m": 120,
+        "ultrafast_cached_input_per_1m": 1.2,
+        "ultrafast_long_context_input_per_1m": 48,
+        "ultrafast_long_context_output_per_1m": 180,
+        "ultrafast_long_context_cached_input_per_1m": 2.4,
+        "ultrafast_cache_write_input_per_1m": 30,
+        "ultrafast_long_context_cache_write_input_per_1m": 60
       }
     },
     "gpt-6.3-astra": {
@@ -773,6 +913,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -876,6 +1017,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -970,6 +1112,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -1079,6 +1222,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -1186,6 +1330,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -1951,6 +2096,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
@@ -2020,6 +2166,7 @@
           "pro",
           "prolite",
           "quorum",
+          "self_serve_business_prolite",
           "self_serve_business_usage_based",
           "team"
         ],
