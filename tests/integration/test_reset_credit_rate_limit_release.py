@@ -223,7 +223,10 @@ async def test_v1_reset_credit_releases_only_confirmed_weekly_reset(async_client
         json={"stickyThreadsEnabled": False, "preferEarlierResetAccounts": False, "apiKeyAuthEnabled": True},
     )
     assert settings.status_code == 200, settings.text
-    key = await async_client.post("/api/api-keys/", json={"name": "reset-credit-release"})
+    key = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "reset-credit-release", "usageSections": "upstream_limits,account_pool_usage,reset_credits"},
+    )
     assert key.status_code == 200, key.text
 
     response = await async_client.post(
