@@ -63,7 +63,9 @@ def _isolate_lifespan_startup_database(monkeypatch: pytest.MonkeyPatch):
         async def seed_hard_sticky_outage_grace_on_startup(self) -> int:
             return 0
 
-    routing_availability_cache = SimpleNamespace(refresh_from_db=AsyncMock())
+    routing_availability_cache = SimpleNamespace(
+        refresh_from_db=AsyncMock(), refresh_short_window_quota_from_db=AsyncMock()
+    )
     monkeypatch.setattr(main, "AccountsRepository", _AccountsRepository)
     monkeypatch.setattr(
         "app.modules.proxy.account_cache.get_routing_availability_cache",
@@ -757,6 +759,8 @@ async def test_lifespan_drains_actual_audit_and_cancelled_fleet_tasks_before_res
 
     monkeypatch.setattr(main, "get_settings", lambda: settings)
     monkeypatch.setattr(main, "get_settings_cache", lambda: settings_cache)
+    # The fleet refresh route reads the settings to decide what the key may see.
+    monkeypatch.setattr("app.modules.api_keys.visibility.get_settings_cache", lambda: settings_cache)
     monkeypatch.setattr(main, "ensure_auto_bootstrap_token", AsyncMock(return_value=None))
     monkeypatch.setattr(main, "get_rate_limit_headers_cache", lambda: rate_limit_cache)
     monkeypatch.setattr(main, "reload_additional_quota_registry", lambda: None)
@@ -964,7 +968,9 @@ async def test_lifespan_marks_bridge_membership_stale_and_records_clean_shutdown
         heartbeat=AsyncMock(),
         list_active=AsyncMock(return_value=[]),
     )
-    routing_availability_cache = SimpleNamespace(refresh_from_db=AsyncMock())
+    routing_availability_cache = SimpleNamespace(
+        refresh_from_db=AsyncMock(), refresh_short_window_quota_from_db=AsyncMock()
+    )
     cache_poller = SimpleNamespace(
         on_invalidation=Mock(),
         prime=AsyncMock(),
@@ -1308,7 +1314,9 @@ async def test_lifespan_marks_bridge_membership_stale_for_hostname_shared_ids(
     # This test owns the bridge-membership lifecycle only. Keep startup's
     # unrelated database-backed seed and routing snapshot out of the mocked
     # database lifecycle so they cannot race another test's SQLite writer.
-    routing_availability_cache = SimpleNamespace(refresh_from_db=AsyncMock())
+    routing_availability_cache = SimpleNamespace(
+        refresh_from_db=AsyncMock(), refresh_short_window_quota_from_db=AsyncMock()
+    )
 
     class _AccountsRepository:
         def __init__(self, _session: object) -> None:

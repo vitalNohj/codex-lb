@@ -110,7 +110,7 @@ class TestAppendStability:
             assert anchor.sticky_key == first, f"key moved on turn {turn}"
             assert anchor.outcome == DERIVATION_OUTCOME_ANCHOR_HIT
 
-    def test_json_mode_note_keeps_same_session_key_and_separates_sessions(self):
+    def test_json_mode_instruction_keeps_same_session_key_and_separates_sessions(self):
         def json_mode_turn(first_user: str, *later: JsonValue) -> ResponsesRequest:
             return ResponsesRequest.model_validate(
                 {
@@ -132,14 +132,14 @@ class TestAppendStability:
 
         api_key = _make_api_key()
         # Past the anchor acceptance floor (see test_key_is_stable_across_a_growing_transcript)
-        # the note sits at the same place every turn, so the key holds.
+        # the JSON instruction stays first in the input every turn, so the key holds.
         turn2 = json_mode_turn("review file a", *exchanges(2))
         turn3 = json_mode_turn("review file a", *exchanges(3))
         turn4 = json_mode_turn("review file a", *exchanges(4))
         other_session = json_mode_turn("review file b", *exchanges(2))
 
-        first_item = cast(list[dict[str, list[JsonValue]]], turn2.input)[0]
-        assert first_item["content"][0] == {"type": "input_text", "text": "Respond in JSON."}
+        first_item = cast(list[JsonValue], turn2.input)[0]
+        assert first_item == {"role": "developer", "content": "Answer in JSON."}
         key = _derive_prompt_cache_key(turn2, api_key)
         assert _derive_prompt_cache_key(turn3, api_key) == key
         assert _derive_prompt_cache_key(turn4, api_key) == key
