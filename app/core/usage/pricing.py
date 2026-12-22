@@ -411,13 +411,16 @@ def _cost_components_microdollars(
     """Plain input, cache-read, output and cache-write cost."""
     uncached_tokens = max(0.0, usage.input_tokens - usage.cached_input_tokens - usage.cache_write_input_tokens)
     input_rate, cached_rate, output_rate = effective_rates(usage, price, service_tier=service_tier)
-    write_rate = effective_cache_write_rate(usage, price, service_tier=service_tier, input_rate=input_rate)
+    write_cost = Decimal(0)
+    if usage.cache_write_input_tokens > 0:
+        write_rate = effective_cache_write_rate(usage, price, service_tier=service_tier, input_rate=input_rate)
+        write_cost = Decimal(str(usage.cache_write_input_tokens)) * Decimal(str(write_rate))
     # USD per million tokens equals microdollars per token.
     return (
         Decimal(str(uncached_tokens)) * Decimal(str(input_rate)),
         Decimal(str(usage.cached_input_tokens)) * Decimal(str(cached_rate)),
         Decimal(str(max(0.0, usage.output_tokens))) * Decimal(str(output_rate)),
-        Decimal(str(usage.cache_write_input_tokens)) * Decimal(str(write_rate)),
+        write_cost,
     )
 
 

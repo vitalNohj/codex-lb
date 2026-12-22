@@ -18766,7 +18766,15 @@ async def test_select_account_with_budget_lease_preference_respects_single_accou
     select_account = AsyncMock(
         return_value=proxy_service.AccountSelection(account=None, error_message="No available accounts")
     )
-    service._load_balancer = cast(Any, SimpleNamespace(select_account=select_account))
+    service._load_balancer = cast(
+        Any,
+        SimpleNamespace(
+            select_account=select_account,
+            # Hold classification reads selection inputs; a non-None error
+            # code classifies the failure as permanent (no transient hold).
+            _load_selection_inputs=AsyncMock(return_value=SimpleNamespace(error_code="no_accounts", accounts=[])),
+        ),
+    )
     settings = SimpleNamespace(routing_strategy="single_account", single_account_id=selected_account)
     monkeypatch.setattr(
         proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=AsyncMock(return_value=settings))

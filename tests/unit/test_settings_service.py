@@ -531,6 +531,7 @@ def _settings_update(
         auto_redeem_reset_credits_before_expiry=False,
         show_reset_credit_expiry_badge=True,
         routing_strategy="capacity_weighted",
+        subagent_account_preference="off",
         relative_availability_power=2.0,
         relative_availability_top_k=5,
         single_account_id=None,

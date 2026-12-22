@@ -315,7 +315,7 @@ export function AccountsPage() {
         </div>
       )}
 
-      {selectedAccount && canWrite ? <AccountRoutingObservation key={`routing-${selectedAccount.accountId}`} accountId={selectedAccount.accountId} /> : null}
+      {selectedAccount && !selectedAccount.synthetic && canWrite ? <AccountRoutingObservation key={`routing-${selectedAccount.accountId}`} accountId={selectedAccount.accountId} /> : null}
 
       <AccountTestDialog
         key={probeDialog.data ?? "account-test"}

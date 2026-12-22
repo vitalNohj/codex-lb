@@ -332,9 +332,14 @@ def test_astra_prices_include_long_context_tiers(tier, expected):
     assert calculate_cost_from_usage(UsageTokens(300000, 1000, 100000), resolved[1], service_tier=tier) == expected
 
 
+def _effective(price: ModelPrice) -> ModelPrice:
+    """OpenAI bills a cache write as ordinary input unless it publishes a write rate."""
+    return replace(price, cache_write_fallback_multiplier=1.0)
+
+
 def test_new_dated_model_beats_legacy_gpt5_wildcard():
     catalog.install_prices({"gpt-5.99": ModelPrice(17, 80)})
-    assert get_pricing_for_model("gpt-5.99-2026-09-10") == ("gpt-5.99", ModelPrice(17, 80))
+    assert get_pricing_for_model("gpt-5.99-2026-09-10") == ("gpt-5.99", _effective(ModelPrice(17, 80)))
     sol = get_pricing_for_model("gpt-5.6")
     assert sol is not None
     assert sol[0] == "gpt-5.6-sol"
@@ -345,20 +350,20 @@ def test_snapshot_round_trip_and_partial_refresh_preserves_missing_models():
     assert catalog.decode_snapshot(json.loads(catalog.encode_snapshot(prices))) == prices
     catalog.install_prices({"gpt-test": ModelPrice(1, 2)})
     catalog.install_prices({"gpt-other": ModelPrice(2, 3)})
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(1, 2))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", _effective(ModelPrice(1, 2)))
 
 
 def test_unlisted_gpt5_family_stays_missing_until_pricing_arrives():
     assert get_pricing_for_model("gpt-5.99") is None
     catalog.install_prices({"gpt-5.99": ModelPrice(17, 80)})
-    assert get_pricing_for_model("gpt-5.99") == ("gpt-5.99", ModelPrice(17, 80))
+    assert get_pricing_for_model("gpt-5.99") == ("gpt-5.99", _effective(ModelPrice(17, 80)))
 
 
 def test_partial_source_outage_retains_compatible_tier_prices():
     complete = ModelPrice(10, 50, 1, flex_input_per_1m=5, flex_output_per_1m=25)
     catalog.install_prices({"gpt-test": complete})
     catalog.install_prices({"gpt-test": ModelPrice(10, 50, 1)})
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", complete)
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", _effective(complete))
 
 
 def test_conflicting_priority_rate_cannot_borrow_long_context_rates():

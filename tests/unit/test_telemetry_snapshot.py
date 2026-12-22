@@ -663,9 +663,9 @@ async def test_snapshot_counts_recognized_pro_family_plans_in_existing_bucket(
     snapshot = await TelemetrySnapshotBuilder(async_session).build(
         "00000000-0000-4000-8000-000000000004", consent="undecided"
     )
-    plan_mix = snapshot.model_dump(mode="json")["accounts"]["plan_mix"]
+    per_plan = snapshot.model_dump(mode="json")["accounts"]["per_plan"]
 
-    assert plan_mix == {"pro": "1", "plus": "0", "team": "0", "free": "0"}
+    assert per_plan == {"pro": 1, "plus": 0, "team": 0, "free": 0}
     assert plan_type not in snapshot.model_dump_json()
 
 

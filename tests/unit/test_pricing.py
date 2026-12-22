@@ -499,7 +499,9 @@ def test_cache_writes_replace_uncached_input_in_cost_breakdown():
     price = ModelPrice(10, 50, 1, cache_write_input_per_1m=12.5)
     breakdown = calculate_cost_breakdown_from_usage(usage, price)
     assert breakdown is not None
-    assert breakdown.input_usd == pytest.approx(0.925)
+    # Cache writes are their own breakdown line, not part of the input line.
+    assert breakdown.input_usd == pytest.approx(0.3)
+    assert breakdown.cache_write_input_usd == pytest.approx(0.625)
     assert breakdown.cached_input_usd == pytest.approx(0.02)
     assert breakdown.output_usd == pytest.approx(0.05)
     assert breakdown.total_usd == pytest.approx(0.995)
@@ -538,7 +540,8 @@ def test_astra_cache_writes_follow_service_tier_and_context(tokens, tier, expect
 
 def test_missing_write_price_preserves_input_charge():
     usage = UsageTokens(100_000, 1000, 20_000, 50_000)
-    assert calculate_cost_from_usage(usage, ModelPrice(10, 50, 1)) == pytest.approx(0.87)
+    price = ModelPrice(10, 50, 1, cache_write_fallback_multiplier=1.0)
+    assert calculate_cost_from_usage(usage, price) == pytest.approx(0.87)
 
 
 @pytest.mark.parametrize("field", ["cached_tokens", "cache_write_tokens"])

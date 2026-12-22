@@ -85,10 +85,8 @@ changing the local file.
 
 ## Compatibility
 
-The migration fixture freezes all 159 active price records after the GPT-6.2
-change merged, 10 Codex
-bootstrap entries, and 14 Claude bounds. Their served prices/windows stay the
-same. The verified GPT-6.1 Sol input window is corrected to **872,000**. The
+The migration fixture freezes 160 active price records from the 2026-12-13
+pricing snapshot, 11 Codex bootstrap entries, and 14 Claude bounds. The verified GPT-6.1 Sol input window is corrected to **872,000**. The
 already merged GPT-6.2 Sol/Astra data now lives here too: 872K input ceilings,
 128K output fallback, full Standard/Priority/Batch and 12-hour write rates, and
 no invented Flex tier. GPT-6.3 Astra has the same published rates and Codex
@@ -97,6 +95,6 @@ Codex catalog's declared ceiling replaces its smaller client default and can
 lower a local ceiling.
 Newly available exact-id upstream metadata also fills formerly unknown
 capabilities (for example Claude Opus 5), using the existing output-bound rules.
-The old separate fallback table disagreed with the active snapshot for GPT-5.6
-Sol (5/30 vs. 4/20 input/output), some chat Priority rates, and GPT-5.4 Pro Flex.
-The catalog preserves the active settlement snapshot, not those stale fallbacks.
+The active settlement snapshot wins over the local fallback prices. GPT-5.6 Sol
+is 5/30 input/output in the snapshot; its local fallback still holds the earlier
+4/20 and applies only when the snapshot has no price for the model.

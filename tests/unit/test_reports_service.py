@@ -342,6 +342,7 @@ async def test_hourly_coverage_since_discloses_non_utc_hourly_pruning(
         aggregate_by_account=AsyncMock(return_value=[]),
         aggregate_by_useragent=AsyncMock(return_value=[]),
         earliest_report_activity_at=AsyncMock(return_value=None),
+        has_repeatable_history_view=AsyncMock(return_value=False),
     )
     service = ReportsService(cast(ReportsRepository, repo))
     fixed_now = datetime(2026, 6, 12, 12, 0, 0, tzinfo=timezone.utc)

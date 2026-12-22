@@ -309,29 +309,26 @@ def test_the_recorded_assistant_content_shape_keeps_the_admission_it_has_today()
     assert contents, "the corpus no longer records an assistant message"
     for content in contents:
         # Recorded, not authored. Every ``output_text`` part the Responses API
-        # produces carries an annotations array, and this shared predicate has
-        # always refused the field. The durable rebuild needs those parts, but
-        # it owns the items it assembles and removes the field from them --
-        # admitting it here instead would change what the already-shipped
-        # fresh-replay paths accept from clients, which is not this change's
-        # concern.
+        # produces carries an annotations array, and ``store: false`` clients
+        # echo the empty one back. An empty list cites nothing, so this fork
+        # admits it.
         assert [cast(Any, part).get("annotations") for part in content] == [[]]
         message: JsonValue = {"type": "message", "role": "assistant", "status": "completed", "content": content}
 
-        assert responses_payload_is_account_neutral_fresh_replay({"input": [message]}) is False
+        assert responses_payload_is_account_neutral_fresh_replay({"input": [message]}) is True
 
 
 @pytest.mark.parametrize(
     ("annotations", "expected"),
     [
-        # Absent entirely: the pre-annotation shape is the one this predicate takes.
+        # Absent and empty both cite nothing; a populated list is account-scoped.
         (None, True),
-        ([], False),
+        ([], True),
         ([{"type": "url_citation", "url": "https://example.test/a", "start_index": 0, "end_index": 1}], False),
         ([{"type": "file_citation", "file_id": "file_owner_scoped", "filename": "notes.md", "index": 3}], False),
     ],
 )
-def test_account_neutral_fresh_replay_admits_no_annotation_list_at_all(
+def test_account_neutral_fresh_replay_admits_only_an_empty_annotation_list(
     annotations: list[JsonValue] | None,
     expected: bool,
 ) -> None:
@@ -347,9 +344,8 @@ def test_account_neutral_fresh_replay_admits_no_annotation_list_at_all(
 
 @pytest.mark.parametrize("annotations", [[], [{"type": "url_citation", "url": "https://example.test/a"}]])
 def test_full_resend_retained_output_reads_annotations_the_same_way(annotations: list[JsonValue]) -> None:
-    # The client-resend path shares the content-part predicate, so anything the
-    # rebuild needed must have stayed out of it: an annotated answer is refused
-    # on the path that was already live, exactly as it was before.
+    # The client-resend path shares the content-part predicate: an empty list is
+    # retained prior output, and an answer that cites something is refused.
     input_items: list[JsonValue] = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "old question"}]},
         {
@@ -361,7 +357,7 @@ def test_full_resend_retained_output_reads_annotations_the_same_way(annotations:
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next question"}]},
     ]
 
-    assert responses_input_suffix_retains_prior_output(input_items, stored_count=1) is False
+    assert responses_input_suffix_retains_prior_output(input_items, stored_count=1) is (annotations == [])
 
 
 def test_account_neutral_replay_projection_removes_response_owned_bookkeeping() -> None:
@@ -5185,6 +5181,7 @@ _POSITIONS: tuple[_Position, ...] = (
 # means one thing in two places cannot be given two readings here either.
 _LEGAL_VALUES: dict[str, tuple[JsonValue, JsonValue]] = {
     "allowed_domains": (["a.test"], ["b.test"]),
+    "annotations": ([], [{"type": "url_citation", "url": "https://example.test/a"}]),
     "arguments": ('{"q":1}', '{"q":2}'),
     "call_id": ("call_one", "call_two"),
     "caller": ({"type": "direct"}, {"type": "direct"}),
@@ -6617,26 +6614,27 @@ def test_a_populated_annotation_list_fails_closed_wherever_it_sits_in_the_answer
 
 @pytest.mark.parametrize("annotations", [[], *[[annotation] for annotation in _POPULATED_ANNOTATIONS]])
 @pytest.mark.parametrize("role", ["assistant", "user", "developer", "system"])
-def test_the_shipped_fresh_replay_admission_refuses_annotations_in_every_position(
+def test_the_shipped_fresh_replay_admission_takes_only_empty_answer_annotations(
     role: str,
     annotations: list[JsonValue],
 ) -> None:
     # The content-part field set is shared with the transparent fresh-replay
     # admission that is already live, in every message position and standing
-    # alone as an input item. What the rebuild needed it took from the items it
-    # assembles itself, so none of these moved.
+    # alone as an input item. Only an answer's empty list is admitted: it cites
+    # nothing, and ``store: false`` clients echo it back.
+    admitted = role == "assistant" and annotations == []
     part_type = "output_text" if role == "assistant" else "input_text"
     part: dict[str, JsonValue] = {"type": part_type, "text": "a line", "annotations": cast(JsonValue, annotations)}
     message: JsonValue = {"type": "message", "role": role, "status": "completed", "content": [part]}
 
-    assert responses_payload_is_account_neutral_fresh_replay({"input": [message]}) is False
+    assert responses_payload_is_account_neutral_fresh_replay({"input": [message]}) is admitted
     assert responses_payload_is_account_neutral_fresh_replay({"input": [part]}) is False
     assert (
         responses_input_suffix_retains_prior_output(
             [_user_item("old question"), message, _user_item("next question")],
             stored_count=1,
         )
-        is False
+        is admitted
     )
 
 

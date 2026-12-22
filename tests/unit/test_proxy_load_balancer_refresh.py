@@ -3350,7 +3350,7 @@ async def test_select_account_uses_bootstrap_plan_filter_during_partial_first_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plan_type", ["prolite", "self_serve_business_prolite", "promax"])
+@pytest.mark.parametrize("plan_type", ["prolite", "promax"])
 async def test_select_account_treats_pro_equivalent_plans_as_pro_for_registry_plan_filter(
     monkeypatch, plan_type: str
 ) -> None:

@@ -2820,7 +2820,7 @@ async def test_astra_63_listing_depends_on_live_codex_catalog(async_client):
     body = response.json()
     wire = next(entry for entry in body["models"] if entry["slug"] == slug)
     assert wire["default_reasoning_level"] == "low"
-    assert [level["effort"] for level in wire["supported_reasoning_levels"]] == list(efforts)
+    assert [level["effort"] for level in wire["supported_reasoning_levels"]] == [*efforts, "persistent"]
     assert wire["additional_speed_tiers"] == ["fast"]
     assert [tier["id"] for tier in wire["service_tiers"]] == ["priority"]
     data = next(entry for entry in body["data"] if entry["id"] == slug)
