@@ -274,17 +274,24 @@ The configured fallback Codex client version (used when the live Codex release l
 
 ### Requirement: Dashboard model metadata exposes supported reasoning efforts
 
-When serving `GET /api/models`, the system MUST expose the supported reasoning
-efforts advertised by each public model catalog entry. The response MUST include
-new upstream-supported efforts such as `max` and `ultra` instead of filtering
-them out.
+When serving `GET /api/models` and `GET /backend-api/codex/models`, the system
+MUST expose supported reasoning efforts advertised by each public model catalog
+entry, including extended efforts such as `max`, `ultra`, and `persistent`,
+instead of filtering them out.
 
 #### Scenario: Dashboard model list exposes GPT-5.6 reasoning efforts
 
-- **WHEN** the model catalog contains `gpt-5.6-sol` with supported efforts `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`
+- **WHEN** the model catalog contains `gpt-5.6-sol` with supported efforts `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`
 - **WHEN** a client calls `GET /api/models`
-- **THEN** the `gpt-5.6-sol` entry's `supportedReasoningEfforts` includes `max` and `ultra`
+- **THEN** the `gpt-5.6-sol` entry's `supportedReasoningEfforts` includes `max`, `ultra`, and `persistent`
 - **AND** `defaultReasoningEffort` reflects the catalog default
+
+#### Scenario: Codex model catalog preserves persistent reasoning effort
+
+- **WHEN** a model entry advertises `persistent` in `supported_reasoning_levels` and `default_reasoning_level`
+- **AND** a client calls `GET /backend-api/codex/models`
+- **THEN** the entry preserves `persistent` in `supported_reasoning_levels` and `default_reasoning_level`
+- **AND** unknown efforts outside the wire allowlist remain filtered out
 
 ### Requirement: Source-model Codex catalog entries are Codex-parseable
 
@@ -1362,6 +1369,29 @@ The per-model reported context window override (`model_context_window_overrides`
 - **WHEN** `GET /v1/models` or `GET /backend-api/codex/models` builds its entries
 - **THEN** the merged overrides are resolved once before the per-model loop from the cached row snapshot and the process settings
 - **AND** no database read happens per model entry
+
+### Requirement: Published Codex providers enable authenticated model discovery
+
+The published machine-local Codex configuration example MUST enable
+`features.api_key_model_discovery` and MUST provide an explicit
+`model_catalog_url` for each documented codex-lb provider. Each catalog URL
+MUST use the same origin as that provider's `base_url` and target
+`/backend-api/codex/models`.
+
+The inline client setup examples MUST supply the same discovery settings.
+Adding discovery settings MUST preserve provider selection, existing
+authentication settings, and the separation between ordinary traffic and
+opt-in capability routing.
+
+#### Scenario: API-key provider has an explicit discovery path
+- **WHEN** a user configures the published codex-lb provider with an API key in a Codex client supporting API-key model discovery
+- **THEN** the example enables API-key discovery and supplies the native catalog URL
+- **AND** the documented discovery configuration does not depend on a previously cached model list
+
+#### Scenario: Opt-in provider retains isolated capability routing
+- **WHEN** a user selects the documented opt-in capability provider
+- **THEN** that provider also supplies an explicit native catalog URL
+- **AND** its capability header remains absent from the ordinary provider
 
 ### Requirement: Source-model base instructions are preserved in Codex catalogs
 

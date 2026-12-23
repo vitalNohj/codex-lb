@@ -167,10 +167,10 @@ async def test_old_idle_upstream_rotates_before_next_turn(async_client, app_inst
     assert first.status_code == 200, first.text
     service = get_proxy_service_for_app(app_instance)
     session = next(iter(service._http_bridge_sessions.values()))
-    session.upstream_connected_at -= 3301
+    session.connected_at -= 2701
     original_headers = dict(session.headers)
     original_affinity = session.affinity
-    old_connected_at = session.upstream_connected_at
+    old_connected_at = session.connected_at
 
     second = await asyncio.wait_for(async_client.post("/v1/responses", json=_payload()), timeout=5)
 
@@ -182,7 +182,7 @@ async def test_old_idle_upstream_rotates_before_next_turn(async_client, app_inst
     assert selections[-1]["fallback_on_preferred_account_unavailable"] is False
     assert session.headers == original_headers
     assert session.affinity == original_affinity
-    assert session.upstream_connected_at > old_connected_at
+    assert session.connected_at > old_connected_at
 
 
 @pytest.mark.asyncio
@@ -259,7 +259,7 @@ async def test_rotation_refuses_a_different_account(
         assert first.status_code == 200, first.text
         service = get_proxy_service_for_app(app_instance)
         session = next(iter(service._http_bridge_sessions.values()))
-        session.upstream_connected_at -= 3301
+        session.connected_at -= 2701
 
     response = await asyncio.wait_for(async_client.post("/v1/responses", json=_payload()), timeout=5)
 
@@ -288,7 +288,7 @@ async def test_rotated_connection_uses_existing_previous_response_not_found_reco
 
         upstreams[0].send_text = expired_send
     else:
-        session.upstream_connected_at -= 3301
+        session.connected_at -= 2701
     set_factory(
         lambda: (
             _PreviousResponseNotFoundUpstreamWebSocket()
@@ -330,7 +330,7 @@ async def test_rotation_preserves_full_history_on_fresh_connection(async_client,
     assert first.status_code == 200, first.text
     service = get_proxy_service_for_app(app_instance)
     session = next(iter(service._http_bridge_sessions.values()))
-    session.upstream_connected_at -= 3301
+    session.connected_at -= 2701
     set_factory(_ConnectionScopedStoreUpstream)
     full_history = [
         {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},

@@ -45,7 +45,7 @@ The system SHALL allow updating key properties via `PATCH /api/api-keys/{id}`. U
 
 When a submitted API key limit rule matches an existing rule by `limit_type`, `limit_window`, and `model_filter`, updating the rule's maximum MUST preserve the latest committed `current_value` and `reset_at` unless `resetUsage` is true. A transient SQLite lock or snapshot conflict during the update MUST roll back and retry the complete read/build/write transaction, including rereading existing limits, before returning an error.
 
-When a submitted API key limit rule does not match an existing rule by `limit_type`, `limit_window`, and `model_filter`, the system MUST initialize the new rule's `current_value` from the API key's successful existing request-log usage in that rule's current window. If `resetUsage` is true, the system MUST initialize submitted limits with `current_value: 0`.
+When a submitted API key limit rule does not match an existing rule by `limit_type`, `limit_window`, and `model_filter`, the system MUST initialize the new rule's `current_value` from the API key's existing request-log usage in that rule's current window. Token and cost rules MUST include only successful requests. Credit rules MUST also include failed requests with reported token usage, matching credit settlement. If `resetUsage` is true, the system MUST initialize submitted limits with `current_value: 0`.
 
 #### Scenario: Update key with timezone-aware expiration
 - **WHEN** admin submits `PATCH /api/api-keys/{id}` with `{ "expiresAt": "2025-12-31T00:00:00Z" }`
@@ -207,6 +207,7 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 
 - **WHEN** `api_key_auth_enabled` is false
 - **AND** the request is classified as local
+- **AND** the client omits a Codex-LB API key
 - **THEN** the dependency returns `None` and the request proceeds without authentication
 
 #### Scenario: API key auth disabled rejects non-local requests
@@ -215,6 +216,31 @@ The dependency SHALL raise a domain exception on validation failure. The excepti
 - **AND** the request is classified as non-local
 - **AND** the request socket peer IP is outside configured `proxy_unauthenticated_client_cidrs`
 - **THEN** the dependency rejects the request with 401
+
+### Requirement: Optional proxy API keys are enforced per request
+
+When global API key authentication is disabled, protected HTTP and WebSocket routes MUST still authenticate a Bearer credential with the Codex-LB key prefix `sk-clb-` and apply its policies. The existing local or explicitly allowlisted connection requirement MUST still apply. Clients that omit a Codex-LB key MUST keep their existing access. Invalid Codex-LB keys MUST be rejected. A signed internal bridge forward MUST preserve and revalidate an optional Codex-LB key.
+
+#### Scenario: A local client opts into account scope
+
+- **WHEN** global API key authentication is disabled and a local client presents a valid account-scoped Codex-LB key
+- **THEN** the proxy authenticates the key and applies its account scope
+- **AND** signed bridge forwarding preserves the same scope
+
+#### Scenario: A local client keeps its existing authentication
+
+- **WHEN** global API key authentication is disabled and a local client presents no bearer or a non-Codex-LB bearer
+- **THEN** its access and routing remain unchanged
+
+#### Scenario: A supplied proxy key is invalid
+
+- **WHEN** a local client presents a bearer with the Codex-LB key prefix and validation fails
+- **THEN** the proxy responds with 401
+
+#### Scenario: A valid optional key does not grant non-local access
+
+- **WHEN** global API key authentication is disabled and a non-local connection outside the allowlist presents a valid Codex-LB key
+- **THEN** the proxy rejects the request with 401
 
 ### Requirement: Proxy identity cannot bypass disabled API-key auth
 
@@ -290,6 +316,23 @@ The system SHALL keep the existing lazy on-read reset strategy for API key usage
 
 - **WHEN** an API key usage limit is expired and no validation request occurs
 - **THEN** the hourly background fallback resets `current_value` to 0 and advances `reset_at` into the future
+
+### Requirement: Background limit reset sweep makes forward progress
+
+The background expired-limit sweep MUST attempt each selected limit at most once per invocation, including when the guarded reset update matches no row. For a finite set of limits, it MUST finish without repeatedly selecting skipped rows and MUST continue to later expired limits in bounded batches. It MUST preserve the exact `reset_at` compare-and-set guard, commit each processed batch, and count only successful resets. Limits with `reset_at >= now` MUST remain unchanged.
+
+#### Scenario: An expired row cannot match the timestamp guard
+
+- **GIVEN** an expired SQLite limit has a second-precision `reset_at` that does not equal the bound timestamp representation
+- **WHEN** the background sweep runs
+- **THEN** the sweep attempts that limit once and terminates without counting or modifying the guarded miss
+
+#### Scenario: A batch of guarded misses precedes resettable limits
+
+- **GIVEN** an entire batch of expired limits fails its guarded updates and later expired limits are resettable
+- **WHEN** the background sweep runs
+- **THEN** it proceeds beyond the skipped batch and resets the later limits
+- **AND** it returns only the number of successful resets and leaves unexpired limits unchanged
 
 ### Requirement: RequestLog API key reference
 
@@ -376,6 +419,114 @@ When computing API key `cost_usd` usage, the system MUST price requests using th
 - **WHEN** an authenticated request for the same model is finalized without `service_tier`
 - **THEN** the system computes `cost_usd` using the standard-tier rate
 
+### Requirement: Published-rate API key credit budgets
+
+A configured `credits` rule MUST accrue a local per-key budget from the versioned published Codex text-token rate card. It MUST NOT represent exact included-subscription quota or a debit of the provider's purchased-credit balance. USD API prices and aggregate account-capacity estimates MUST NOT supply credit conversion rates.
+
+#### Scenario: Fractional traffic exhausts a one-credit rule
+- **GIVEN** a one-credit rule and Standard `gpt-5.6-sol` requests
+- **WHEN** two requests each settle 6,000 uncached input tokens
+- **THEN** the stored counter is 1.2 credits rather than zero
+- **AND** the next request is refused
+
+### Requirement: Durable fractional credit settlement
+
+Admission MUST reserve request-aware credit estimates. Settlement MUST price actual input, cached input and output tokens using the reservation's admitted model and requested credit tier. It MUST retain fractions in integer units of 10^-8 credits, ignore response-only pricing labels, and preserve exactly-once settlement, release and reset fences.
+
+#### Scenario: Pricing survives sessions and response labels
+- **GIVEN** a persisted Fast `gpt-6.1-sol` reservation
+- **WHEN** another session settles 100,000 cached input tokens with different response model and tier labels
+- **THEN** the admitted pricing basis charges 0.5 credits exactly once
+
+#### Scenario: Failures without usage do not charge
+- **WHEN** an admitted request fails with no reported token usage
+- **THEN** settlement charges zero credits
+
+#### Scenario: Failed streams charge only reported credit usage
+- **WHEN** a terminal failure or incomplete response reports input or output tokens
+- **THEN** settlement charges credits for those tokens and releases other reserved counters
+- **AND** new credit-rule backfill applies the same pricing to the logged usage
+
+#### Scenario: A transient write failure preserves reported usage
+- **GIVEN** a failed stream reports token usage
+- **WHEN** its settlement write fails
+- **THEN** the tracked settlement retries using the same reported usage and reservation fence
+- **AND** if settlement cannot confirm the charge within the foreground wait budget, the tracked task continues and ordering-sensitive health writes require a confirmed settlement
+
+#### Scenario: Usage arrives after the reservation was released
+- **GIVEN** cleanup has refunded an admitted request's reservation
+- **WHEN** its terminal event supplies token usage
+- **THEN** settlement adds the credit charge once to the matching original limit window using the admitted model and tier
+- **AND** it leaves refunded non-credit counters and reset windows unchanged
+
+### Requirement: Credit admission refuses unsupported prices
+
+Credit admission MUST use Standard rates for absent, `auto` and `default` tiers, 2 for `fast`/`priority`, and 6 for supported `ultrafast` models. It MUST refuse unpriced models and tiers, including `flex`, before upstream dispatch even at zero estimated usage. Model-less metadata MUST reserve zero credits but still respect exhausted global limits.
+
+#### Scenario: Unpriced admission is not free
+- **WHEN** an unpriced request has an applicable credit rule
+- **THEN** admission refuses it even at zero estimated token usage
+- **AND** the transaction leaves no committed partial reservation
+
+#### Scenario: Metadata preserves zero-charge admission
+- **WHEN** a model-less metadata request or a file registration or finalization request is below its global credit limit
+- **THEN** admission reserves zero credits
+- **AND** an exhausted global credit limit still rejects the request
+
+### Requirement: Whole-credit API presentation
+
+Public maximum, used and remaining fields MUST retain integer whole-credit units. Used credits MUST be rounded down only for presentation. Remaining credit MUST be derived from the presented maximum and used values. Enforcement MUST use the unrounded stored counter.
+
+#### Scenario: Fractional usage retains integer API fields
+- **WHEN** a one-credit rule has consumed 0.5 credits
+- **THEN** its public maximum, used and remaining fields are 1, 0 and 1
+- **AND** its stored counter retains 0.5 credits
+
+#### Scenario: Exhausted usage reports no remaining credit
+- **WHEN** a one-credit rule has consumed 1.2 credits
+- **THEN** its public used and remaining fields are 1 and 0
+
+#### Scenario: Usage above the maximum remains visible
+- **WHEN** a one-credit rule has consumed 2.2 credits
+- **THEN** its public used and remaining fields are 2 and 0
+
+### Requirement: Credit history reconstruction
+
+A new credit rule without `resetUsage` MUST reconstruct that key's current-window non-warmup logs by model and requested tier; missing requested tier means Standard. It MUST include failed requests with reported tokens and reject unpriced token-bearing history. Editing a matching rule MUST preserve its fractional counter and reset time unless `resetUsage` is true.
+
+#### Scenario: History and matching-rule edits preserve fractions
+- **WHEN** a credit rule is added after cached, uncached and failed token-bearing requests
+- **THEN** reconstruction prices only that key's current-window non-warmup usage
+- **AND** a later maximum-only edit preserves its fractional counter
+
+### Requirement: Credit counter migration
+
+The migration MUST check conversion ranges before scaling credit counters, preserve other counter types, and add a nullable reservation tier. Writers MUST pause and drain requests before either direction. Upgrade MUST reject pending legacy credit reservations whose admitted tier was never stored. Downgrade MUST disclose the loss of accumulated fractions.
+
+#### Scenario: Migration preserves safe legacy values
+- **WHEN** safe whole-credit counters are upgraded and downgraded without new usage
+- **THEN** the original counters and nullable ledger values are restored
+- **AND** non-credit limits are unchanged
+
+#### Scenario: A legacy credit reservation is still pending
+- **WHEN** a reserved or settling legacy credit reservation remains at upgrade
+- **THEN** upgrade stops before counter or schema changes
+- **AND** the operator must finish or release it under the legacy application before retrying
+
+#### Scenario: Unsafe counters stop before mutation
+- **WHEN** any converted table contains an unsafe legacy counter
+- **THEN** upgrade stops before conversion or schema mutation
+
+### Requirement: Bounded credit counter storage
+
+Credit maxima MUST fit signed 64-bit fixed-point storage. Credit counters MUST saturate at the physical integer ceiling and remain exhausted until reset. A later reservation release MUST NOT reopen a saturated credit counter.
+
+#### Scenario: Late releases cannot reopen a saturated budget
+- **WHEN** settlement reaches the physical credit-storage ceiling with another reservation still pending
+- **AND** that other reservation is subsequently released
+- **THEN** the counter remains the signed 64-bit integer maximum
+- **AND** further admission is refused until reset
+
 ### Requirement: gpt-5.4 pricing is recognized
 The system MUST recognize `gpt-5.4` pricing when computing request costs. For standard-tier requests with more than 272K input tokens, the system MUST apply the published higher long-context rates.
 
@@ -424,10 +575,11 @@ The service contract SHALL be typed explicitly: `enforce_limits_for_request(key_
 - **THEN** all proxy requests return 429
 
 ### Requirement: Limit update with usage state preservation
-When updating API key limits, the system SHALL preserve existing usage state (`current_value`, `reset_at`) for unchanged limit rules. Limit comparison key is `(limit_type, limit_window, model_filter)`.
+When updating API key limits without `resetUsage`, the system SHALL preserve existing usage state (`current_value`, `reset_at`) for unchanged limit rules. Limit comparison key is `(limit_type, limit_window, model_filter)`.
 
-- Matching existing rule: `current_value` and `reset_at` SHALL be preserved; only `max_value` is updated
-- New rule (no match) without `resetUsage`: `current_value` SHALL be initialized from the API key's successful existing request-log usage in the new rule's current window, with a fresh `reset_at`
+- Matching existing rule without `resetUsage`: `current_value` and `reset_at` SHALL be preserved; only `max_value` is updated
+- Matching existing rule with `resetUsage`: `current_value=0` and fresh `reset_at`
+- New rule (no match) without `resetUsage`: `current_value` SHALL be initialized from the API key's existing request-log usage in the new rule's current window, with a fresh `reset_at`. Token and cost rules SHALL count successful requests only; credit rules SHALL also count failed requests with reported token usage
 - New rule (no match) with `resetUsage`: `current_value=0` and fresh `reset_at`
 - Removed rule (in existing but not in update): row is deleted
 
@@ -442,19 +594,23 @@ Usage reset SHALL only occur via an explicit action (`resetUsage` field or dedic
 #### Scenario: Same policy re-submission preserves usage state
 
 - **WHEN** an API key PATCH includes `limits` with identical rules (same type/window/filter/max_value)
+- **AND** `resetUsage` is not true
 - **THEN** existing `current_value` and `reset_at` are unchanged
 
 #### Scenario: max_value adjustment preserves counters
 
 - **WHEN** an API key PATCH changes only `max_value` for an existing matched limit rule
+- **AND** `resetUsage` is not true
 - **THEN** that rule's existing `current_value` and `reset_at` are unchanged
 
 #### Scenario: Adding a new limit backfills current-window usage
 
-- **WHEN** an API key has successful request-log usage in the active window
+- **WHEN** an API key has successful and failed token-bearing request-log usage in the active window
 - **AND** an API key PATCH adds a limit rule that does not match any existing rule
 - **AND** `resetUsage` is not true
-- **THEN** the new rule's `current_value` reflects successful existing request-log usage for that rule's current window
+- **THEN** the new rule's `current_value` reflects that key's usage in the rule's current window
+- **AND** token and cost rules include successful requests only
+- **AND** credit rules also include failed requests with reported token usage
 - **AND** the new rule receives a fresh `reset_at`
 
 #### Scenario: resetUsage keeps new limits at zero
@@ -926,7 +1082,7 @@ The API key create and edit dialogs SHALL display assigned-account quota badges 
 
 The dashboard API key CRUD surface MUST allow callers to persist optional
 enforced reasoning efforts advertised by the model catalog, including extended
-GPT-5.6 efforts `max` and `ultra`.
+GPT-5.6 efforts `max` and `ultra`, as well as `persistent`.
 
 #### Scenario: API key accepts extended enforced reasoning effort on create
 
@@ -939,6 +1095,12 @@ GPT-5.6 efforts `max` and `ultra`.
 - **WHEN** a dashboard client updates an API key with `enforcedReasoningEffort: "max"`
 - **THEN** the request is accepted
 - **AND** the response returns `enforcedReasoningEffort: "max"`
+
+#### Scenario: API key accepts persistent enforced reasoning effort
+
+- **WHEN** a dashboard client creates or updates an API key with `enforcedReasoningEffort: "PERSISTENT"`
+- **THEN** the request is accepted
+- **AND** the response returns `enforcedReasoningEffort: "persistent"`
 
 ### Requirement: Per-key transport policy override
 
@@ -2005,6 +2167,27 @@ Native Claude price lookup MUST exact-match a price key after removing at most o
 - **WHEN** an API key whose `allowed_models` is exactly `cc/custom-slug` requests the bare `custom-slug`, which resolves no route
 - **THEN** the request is refused before quota reservation or upstream traffic
 
+### Requirement: GPT-6.2 Astra and Sol have bundled usage prices
+
+API-key usage, request-log, reservation, and aggregate costs MUST use the bundled rates below when no catalog entry takes precedence. `fast` and `priority` MUST use Fast rates, and `flex` MUST use Standard rates. When input exceeds 272,000 tokens, long-context rates MUST apply to the whole request. Otherwise short-context rates MUST apply. Versioned and snapshot aliases MUST use the canonical entry when no exact price exists.
+
+#### Scenario: Bundled rate matrix
+
+- **GIVEN** no catalog entry takes precedence
+- **WHEN** a usage calculation prices GPT-6.2 Astra or Sol
+- **THEN** it uses the applicable input / cached input / output rate in USD per million tokens
+
+| Model | Standard short | Standard long | Fast short | Fast long |
+| --- | --- | --- | --- | --- |
+| `gpt-6.2-astra` | 8 / 0.40 / 40 | 16 / 0.80 / 60 | 16 / 0.80 / 80 | 32 / 1.60 / 120 |
+| `gpt-6.2-sol` | 2 / 0.10 / 10 | 4 / 0.20 / 15 | 4 / 0.20 / 20 | 8 / 0.40 / 30 |
+
+#### Scenario: A dated Astra snapshot uses Fast long-context rates
+
+- **GIVEN** the bundled fallback is active
+- **WHEN** `gpt-6.2-astra-2026-11-21` is requested with `fast`, 272,001 input tokens including 100,000 cached tokens, and 100,000 output tokens
+- **THEN** its token cost is `$17.664032`
+
 ### Requirement: API key last-used tracking is write-behind and coalesced
 
 The system SHALL track `api_keys.last_used_at` through a process-local write-behind coalescer instead of writing the column inside each reservation-settlement transaction. Settlement paths MUST record the key's used-at timestamp in memory (keyed by API key id, keeping the per-key maximum), and a replica-local periodic flusher (constant 30-second interval, not leader-gated) MUST fold all pending touches into the database in a single transaction per flush. Every flushed write MUST apply monotonic greatest-wins semantics — the stored `last_used_at` is only advanced, never regressed, even when multiple replicas flush out of order (`GREATEST(coalesce(last_used_at, epoch), :new)` semantics; the dialect-portable guarded UPDATE `WHERE last_used_at IS NULL OR last_used_at < :new` is an acceptable implementation on both PostgreSQL and SQLite). Graceful shutdown MUST flush every recorded touch: the flusher's stop sequence MUST switch the coalescer to shutdown write-through mode before performing the final flush, so a touch recorded after (or concurrently with) the final flush — for example by a settlement task that outlived the shutdown drain of persistence tasks — is flushed immediately by the recording path itself instead of being parked in a pending map that no longer has a flusher. Shutdown-path flushes (the final flush and write-through flushes after it) MUST retry transient failures a bounded number of times (3 attempts with a short constant backoff); if every attempt fails, the pending touches (API key ids and their timestamps) MUST be logged at WARNING so operators can reconstruct the lost values, and the failure MUST NOT propagate to the caller. On process crash, losing at most one flush interval (~30 seconds) of `last_used_at` freshness is accepted: the column's only consumer is the dashboard API response field (`lastUsedAt`), which no routing, ordering, or enforcement logic reads, so observed staleness of up to the flush interval is a display-only effect. A failed periodic flush MUST retain the pending touches for a later flush rather than dropping them.
@@ -2223,9 +2406,9 @@ The dashboard API-key create, update, list, and response surfaces SHALL expose
 an optional `allowedReasoningEfforts` list. When absent or `null`, the API key
 MUST retain unrestricted reasoning-effort behavior. When present, the list
 MUST be non-empty and consist only of the supported client-plane efforts
-`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`. The service
-MUST trim, case-normalize, de-duplicate, and return entries in canonical
-catalog order.
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`.
+The service MUST trim, case-normalize, de-duplicate, and return entries in
+canonical catalog order.
 
 `allowedReasoningEfforts` MUST be mutually exclusive with
 `enforcedReasoningEffort`. Create and PATCH requests MUST validate the
@@ -2245,6 +2428,14 @@ validation error instead of an internal server error.
   `allowedReasoningEfforts: ["XHIGH", "low", "high", "low"]`
 - **THEN** the response returns `allowedReasoningEfforts` as
   `["low", "high", "xhigh"]`
+- **AND** `enforcedReasoningEffort` is null
+
+#### Scenario: Create an effort-selectable key with persistent
+
+- **WHEN** an administrator creates an API key with
+  `allowedReasoningEfforts: ["PERSISTENT", "low", "ultra"]`
+- **THEN** the response returns `allowedReasoningEfforts` as
+  `["low", "ultra", "persistent"]`
 - **AND** `enforcedReasoningEffort` is null
 
 #### Scenario: Reject an empty allowlist
@@ -2488,3 +2679,70 @@ The database SHALL provide an index that supports filtering request logs by API 
 - **THEN** the `request_logs` table includes an index whose leading key columns are `api_key_id` and descending `requested_at`
 - **AND** the 7-day account-cost breakdown query for an API key is satisfiable by that index for its filter phase
 
+### Requirement: Compact failed persistence retains durable cleanup responsibility
+
+Compact settlement MUST retain shielded request cleanup through the existing settlement and fail-safe release attempts, including their existing bounded persistence retries. If both attempts fail, it MUST leave the durable reservation accounted for and eligible for existing stale-reservation reclamation without creating an indefinite per-request retry task or queued retry record. It MUST report `usage_settlement_failed` with unconfirmed release and MUST NOT perform account-health writes based on unconfirmed settlement. Successful settlement or confirmed fail-safe release MUST retain existing behavior. Existing stale-reclamation intervals and age thresholds MUST remain unchanged.
+
+#### Scenario: Sustained compact persistence failure
+
+- **GIVEN** admitted compact requests with durable reservations
+- **WHEN** both settlement and fail-safe release fail for each request
+- **THEN** each unresolved reservation remains reserved and counted against its key
+- **AND** responses report unconfirmed settlement failure without accumulating detached retry work
+- **AND** existing stale reclamation can later release eligible reservations and restore quota exactly once
+
+#### Scenario: Cancellation during compact cleanup
+
+- **WHEN** cancellation is active during compact settlement and fail-safe release
+- **THEN** shielded cleanup attempts still run
+- **AND** failed attempts do not falsely confirm release or create detached retries
+
+### Requirement: Ultrafast costs follow the billable response tier
+
+Request-log costs and API-key cost-limit settlement MUST use the effective
+upstream response tier and the same Ultrafast token prices for streaming and
+non-streaming Responses requests. Cached reads MUST remain distinct from
+ordinary input. Settlement MUST remain idempotent.
+Cost limits MUST retain fractional-microdollar truncation without losing an
+integral microdollar to binary floating-point representation error.
+
+#### Scenario: Confirmed Ultrafast response
+- **WHEN** a request asks for Ultrafast and upstream reports Ultrafast
+- **THEN** the log preserves requested and actual Ultrafast metadata
+- **AND** persisted costs and settled limits use Ultrafast rates
+
+#### Scenario: Ultrafast request downgraded to default
+- **WHEN** a request asks for Ultrafast but upstream reports default
+- **THEN** the log retains requested and actual tiers separately
+- **AND** costs and settled limits use standard rates
+
+#### Scenario: Previously recorded cost
+- **WHEN** the pricing fix is installed
+- **THEN** existing non-NULL costs are not rewritten merely because a request asked for Ultrafast
+
+#### Scenario: Small Ultrafast requests settle exact whole microdollars
+- **WHEN** an Ultrafast response has 32 input tokens and 7 output tokens
+- **THEN** settlement records 4020 microdollars
+- **AND** 40 input tokens including 3 cached tokens and 3 output tokens settle 3138 microdollars
+- **AND** genuinely fractional microdollar costs are truncated, not rounded up
+
+### Requirement: Cache-write costs settle API-key limits
+
+API-key cost accounting MUST include known cache-write usage at the applicable
+write price with the same input partition and service-tier/context selection as
+request costs. Existing reservation finalization, idempotency and cancellation
+rules MUST remain unchanged.
+
+#### Scenario: Mixed input settles once
+
+- **GIVEN** a keyed response contains ordinary input, cached reads and cache writes
+- **WHEN** its reservation is finalized
+- **THEN** the cost limit receives the independently calculated total microdollars
+- **AND** repeated finalization does not charge it twice
+- **AND** no reservation remains pending
+
+#### Scenario: Legacy usage omits writes
+
+- **GIVEN** a keyed request has no cache-write usage field
+- **WHEN** usage is finalized
+- **THEN** its recorded cost and cost-limit settlement match the previous behavior

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useReducer, useState, type CSSProperties } from "react";
+import { ReadSnapshotStatus } from "@/components/read-snapshot-status";
+import { isSnapshotWarming } from "@/schemas/read-snapshot";
 import { Trans, useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
@@ -13,6 +15,7 @@ import { ResetCreditConfirmDialog } from "@/features/accounts/components/reset-c
 import { ResizablePanel } from "@/components/resizable-panel";
 import { AccountCards } from "@/features/dashboard/components/account-cards";
 import { AccountList } from "@/features/dashboard/components/account-list";
+import { AccountScrollArea } from "@/features/dashboard/components/account-scroll-area";
 import { AccountSummaryLine } from "@/features/dashboard/components/account-summary-line";
 import { AccountTypeFilterToggle } from "@/features/dashboard/components/account-type-filter-toggle";
 import { AccountViewModeToggle } from "@/features/dashboard/components/account-view-mode-toggle";
@@ -23,15 +26,21 @@ import { DashboardViewSelector } from "@/features/dashboard/components/filters/d
 import { OverviewTimeframeSelect } from "@/features/dashboard/components/filters/overview-timeframe-select";
 import { RequestFilters } from "@/features/dashboard/components/filters/request-filters";
 import { RecentRequestsTable } from "@/features/dashboard/components/recent-requests-table";
+import { RequestActivityHeatmap } from "@/features/dashboard/components/request-activity-heatmap";
 import { SplitViewToggle } from "@/features/dashboard/components/split-view-toggle";
 import { StatsGrid } from "@/features/dashboard/components/stats-grid";
 import { UsageDonuts } from "@/features/dashboard/components/usage-donuts";
 import { WeeklyCreditsPaceCard } from "@/features/dashboard/components/weekly-credits-pace-card";
 import { useAuthStore, usePermission } from "@/features/auth/hooks/use-auth";
-import { useDashboard, useDashboardProjections } from "@/features/dashboard/hooks/use-dashboard";
+import {
+  useDashboard,
+  useDashboardProjections,
+  useDashboardRequestActivity,
+} from "@/features/dashboard/hooks/use-dashboard";
 import { useConversations } from "@/features/dashboard/hooks/use-conversations";
 import { useRequestLogs } from "@/features/dashboard/hooks/use-request-logs";
 import { DEFAULT_DASHBOARD_LAYOUT } from "@/features/dashboard/layout";
+import { buildUpstreamOptions } from "@/features/dashboard/upstream-options";
 import { accountTypeKey, buildDashboardView } from "@/features/dashboard/utils";
 import { useSettings } from "@/features/settings/hooks/use-settings";
 import {
@@ -54,6 +63,12 @@ import { REQUEST_STATUS_LABELS } from "@/utils/constants";
 import { getErrorMessageOrNull } from "@/utils/errors";
 import { formatModelLabel, formatCurrency, formatSlug } from "@/utils/formatters";
 import { usePrivacyStore } from "@/hooks/use-privacy";
+import { cn } from "@/lib/utils";
+import { getBrowserReportsTimeZone } from "@/features/reports/date";
+import {
+  getTimeZoneDateKey,
+  msUntilNextTimeZoneDay,
+} from "@/features/dashboard/components/request-activity-heatmap-utils";
 
 const MODEL_OPTION_DELIMITER = ":::";
 /** Split-view accounts panel default: the viewport minus header, overview band, and status bar. */
@@ -76,7 +91,9 @@ export function DashboardPage() {
   const showAccountBurnrate = useDashboardPreferencesStore((s) => s.accountBurnrateEnabled);
   const accountViewMode = useDashboardPreferencesStore((s) => s.accountViewMode);
   const requestLogViewMode = useDashboardPreferencesStore((s) => s.requestLogViewMode);
+  const fullscreenAccounts = searchParams.get("accountsFullscreen") === "1";
   const accountListSort = useDashboardPreferencesStore((s) => s.accountListSort);
+  const dashboardDisplayMode = useDashboardPreferencesStore((s) => s.dashboardDisplayMode);
   const setAccountViewMode = useDashboardPreferencesStore((s) => s.setAccountViewMode);
   const setRequestLogViewMode = useDashboardPreferencesStore((s) => s.setRequestLogViewMode);
   const accountTypeVisibility = useDashboardPreferencesStore((s) => s.accountTypeVisibility);
@@ -120,19 +137,46 @@ export function DashboardPage() {
   const dashboardTimeframe =
     dashboardView === "conversations" ? conversationTimeframe : overviewTimeframe;
   const dashboardQuery = useDashboard(dashboardTimeframe);
+  const requestActivityTimeZone = getBrowserReportsTimeZone() ?? "UTC";
+  const requestActivityQuery = useDashboardRequestActivity(
+    !fullscreenAccounts && dashboardDisplayMode === "requestHeatmap",
+    requestActivityTimeZone,
+  );
+  const [, triggerRequestActivityDayRollover] = useReducer((tick: number) => tick + 1, 0);
+  const requestActivityDate = getTimeZoneDateKey(new Date(), requestActivityTimeZone);
+
+  useEffect(() => {
+    if (fullscreenAccounts || dashboardDisplayMode !== "requestHeatmap") {
+      return;
+    }
+    let timeoutId: number | undefined;
+    const scheduleNextDayCheck = () => {
+      const delayMs = msUntilNextTimeZoneDay(new Date(), requestActivityTimeZone);
+      timeoutId = window.setTimeout(() => {
+        triggerRequestActivityDayRollover();
+        scheduleNextDayCheck();
+      }, delayMs);
+    };
+    scheduleNextDayCheck();
+    return () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [fullscreenAccounts, dashboardDisplayMode, requestActivityTimeZone]);
   const [retainedDashboardLoadError, setRetainedDashboardLoadError] =
     useState<RetainedDashboardLoadError | null>(null);
   const [overviewRetryTimeframe, setOverviewRetryTimeframe] =
     useState<OverviewTimeframe | null>(null);
-  const projectionsQuery = useDashboardProjections(Boolean(dashboardQuery.data));
+  const projectionsQuery = useDashboardProjections();
   const conversationsState = useConversations({
-    enabled: canReadConversations && dashboardView === "conversations",
+    enabled: !fullscreenAccounts && canReadConversations && dashboardView === "conversations",
   });
   const { conversationsQuery } = conversationsState;
   // Read-only sessions never see the API-key filter control, so they must not
   // query with one either (URL-carried `apiKeyId` is dropped).
   const { filters, logsQuery, optionsQuery, updateFilters } = useRequestLogs({
-    enabled: dashboardView === "request-logs",
+    enabled: !fullscreenAccounts && dashboardView === "request-logs",
     allowApiKeyFilters: canReadApiKeys,
   });
   const { pauseMutation, resumeMutation, limitWarmupMutation } = useAccountMutations();
@@ -142,11 +186,28 @@ export function DashboardPage() {
   const activeListIsFetching = dashboardView === "request-logs"
     ? logsQuery.isFetching
     : conversationsQuery.isFetching;
-  const isRefreshing = dashboardQuery.isFetching || projectionsQuery.isFetching || activeListIsFetching;
+  const isRefreshing =
+    dashboardQuery.isFetching ||
+    projectionsQuery.isFetching ||
+    requestActivityQuery.isFetching ||
+    activeListIsFetching;
 
   const handleRefresh = useCallback(() => {
+    triggerRequestActivityDayRollover();
     void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
   }, [queryClient]);
+
+  const handleFullscreenChange = (fullscreen: boolean) => {
+    setSearchParams((current) => {
+      const next = new URLSearchParams(current);
+      if (fullscreen) {
+        next.set("accountsFullscreen", "1");
+      } else {
+        next.delete("accountsFullscreen");
+      }
+      return next;
+    });
+  };
 
   const handleOverviewTimeframeChange = useCallback(
     (timeframe: OverviewTimeframe) => {
@@ -300,6 +361,15 @@ export function DashboardPage() {
     [optionsQuery.data?.modelOptions],
   );
 
+  const upstreamOptions = useMemo(
+    () => buildUpstreamOptions(optionsQuery.data?.upstreams ?? [], t),
+    [optionsQuery.data?.upstreams, t],
+  );
+  const modelSourceLabels = useMemo(
+    () => new Map(upstreamOptions.map((option) => [option.value, option.label])),
+    [upstreamOptions],
+  );
+
   const blurred = usePrivacyStore((s) => s.blurred);
 
   const conversationSummary = useMemo(() => {
@@ -350,6 +420,11 @@ export function DashboardPage() {
       });
       suffixParts.push(labels.join(", "));
     }
+    if (filters.upstreams.length > 0) {
+      // Fall back to the stable id when the options have not loaded or no longer list it.
+      const labels = filters.upstreams.map((id) => upstreamOptions.find((o) => o.value === id)?.label ?? id);
+      suffixParts.push(labels.join(", "));
+    }
     if (filters.search) {
       suffixParts.push(`"${filters.search}"`);
     }
@@ -360,11 +435,14 @@ export function DashboardPage() {
       return (
         <Trans
           i18nKey="dashboard.conversation.summaryWithFilters"
-          values={{ id: filters.conversationId, count, cost, filters: suffixParts.join(", ") }}
+          values={{ id: filters.conversationId, count, cost }}
           components={[
             <code key="id" className={codeClass} />,
             <code key="count" className={codeClass} />,
             <code key="cost" className={codeClass} />,
+            // Pass filter text as React text children in a component slot so
+            // operator-named sources like "{{cost}}" or "<0>...</0>" stay literal.
+            <Fragment key="filters">{suffixParts.join(", ")}</Fragment>,
           ]}
         />
       );
@@ -380,7 +458,7 @@ export function DashboardPage() {
         ]}
       />
     );
-  }, [logPage?.conversation, filters, t, accountOptions, apiKeyOptions, modelOptions, blurred]);
+  }, [logPage?.conversation, filters, t, accountOptions, apiKeyOptions, modelOptions, upstreamOptions, blurred]);
 
   const statusOptions = useMemo(
     () =>
@@ -391,7 +469,7 @@ export function DashboardPage() {
     [optionsQuery.data?.statuses, t],
   );
 
-  const dashboardLoadError = getErrorMessageOrNull(dashboardQuery.error);
+  const dashboardLoadError = isSnapshotWarming(dashboardQuery.error) ? null : getErrorMessageOrNull(dashboardQuery.error);
   if (
     retainedDashboardLoadError !== null &&
     (overview || retainedDashboardLoadError.timeframe !== dashboardTimeframe)
@@ -417,7 +495,7 @@ export function DashboardPage() {
     dashboardQuery.isFetching || overviewRetryTimeframe === dashboardTimeframe;
   const errorMessage =
     (overview ? dashboardLoadError : null) ||
-    (dashboardView === "request-logs" && optionsQuery.error instanceof Error && optionsQuery.error.message) ||
+    (!fullscreenAccounts && dashboardView === "request-logs" && optionsQuery.error instanceof Error && optionsQuery.error.message) ||
     null;
 
   const usageDonuts = view ? (
@@ -433,25 +511,62 @@ export function DashboardPage() {
     />
   ) : null;
 
-  const usageBlock = view?.weeklyCreditPace ? (
+  const snapshotStatus = (
+    <ReadSnapshotStatus snapshot={overview?.snapshot} warming={isSnapshotWarming(dashboardQuery.error)} />
+  );
+
+  const showRequestHeatmap = dashboardDisplayMode === "requestHeatmap";
+  const usageBlock = view && (view.weeklyCreditPace || showRequestHeatmap) ? (
     <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
       {usageDonuts}
-      <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+      {showRequestHeatmap ? (
+        <RequestActivityHeatmap
+          days={requestActivityQuery.data?.days}
+          timeZone={requestActivityTimeZone}
+          currentDate={requestActivityDate}
+          error={requestActivityQuery.error}
+          isLoading={requestActivityQuery.isPending || requestActivityQuery.isFetching}
+        />
+      ) : (
+        <WeeklyCreditsPaceCard pace={view.weeklyCreditPace} />
+      )}
     </div>
   ) : (
     usageDonuts
   );
 
+  const accountsPanel =
+    accountViewMode !== "cards" ? (
+      <AccountList
+        compact={accountViewMode === "compact"}
+        expanded={fullscreenAccounts}
+        accounts={visibleAccounts}
+        readOnly={!canWriteAccounts}
+        sort={accountListSort}
+        onSortChange={setAccountListSort}
+        onAction={handleAccountAction}
+      />
+    ) : (
+      <AccountCards
+        accounts={visibleAccounts}
+        expanded={fullscreenAccounts}
+        readOnly={!canWriteAccounts}
+        fluidColumns={splitViewEnabled && !fullscreenAccounts}
+        onAction={handleAccountAction}
+      />
+    );
+
   const accountsSection = view ? (
     <section
-      className="space-y-4"
+      aria-label={t("accounts.page.title")}
+      className={fullscreenAccounts ? "flex min-h-0 flex-1 flex-col" : "space-y-4"}
       // Beside the request log there is room for far more than the default two
       // rows, so split view seeds the panel height from the viewport. A height
       // the operator dragged to still wins: ResizablePanel sets the same
       // variable on a nearer element.
       style={splitViewEnabled ? ({ "--panel-height": SPLIT_VIEW_ACCOUNT_PANEL_HEIGHT } as CSSProperties) : undefined}
     >
-      <div className="flex flex-wrap items-center gap-3">
+      <div className={cn("flex shrink-0 flex-wrap items-center gap-3", fullscreenAccounts && "py-6")}>
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <h2 className="text-[13px] font-medium uppercase tracking-wider text-muted-foreground">{t("accounts.page.title")}</h2>
           <AccountSummaryLine accounts={overview?.accounts ?? []} />
@@ -461,32 +576,28 @@ export function DashboardPage() {
           value={accountTypeVisibility}
           onToggle={(key) => setAccountTypeVisibility(key, !accountTypeVisibility[key])}
         />
-        <AccountViewModeToggle value={accountViewMode} onChange={setAccountViewMode} />
+        <AccountViewModeToggle
+          value={accountViewMode}
+          onChange={setAccountViewMode}
+          fullscreen={fullscreenAccounts}
+          onFullscreenChange={handleFullscreenChange}
+        />
       </div>
-      <ResizablePanel
-        height={accountPanelHeight}
-        onHeightChange={setAccountPanelHeight}
-        minHeight={ACCOUNT_PANEL_MIN_HEIGHT_PX}
-        maxHeight={ACCOUNT_PANEL_MAX_HEIGHT_PX}
-        label={t("dashboard.accounts.resizeLabel")}
-      >
-        {accountViewMode === "list" ? (
-          <AccountList
-            accounts={visibleAccounts}
-            readOnly={!canWriteAccounts}
-            sort={accountListSort}
-            onSortChange={setAccountListSort}
-            onAction={handleAccountAction}
-          />
-        ) : (
-          <AccountCards
-            accounts={visibleAccounts}
-            readOnly={!canWriteAccounts}
-            fluidColumns={splitViewEnabled}
-            onAction={handleAccountAction}
-          />
-        )}
-      </ResizablePanel>
+      {fullscreenAccounts ? (
+        <AccountScrollArea fullscreen bordered={accountViewMode === "list" && visibleAccounts.length > 0}>
+          {accountsPanel}
+        </AccountScrollArea>
+      ) : (
+        <ResizablePanel
+          height={accountPanelHeight}
+          onHeightChange={setAccountPanelHeight}
+          minHeight={ACCOUNT_PANEL_MIN_HEIGHT_PX}
+          maxHeight={ACCOUNT_PANEL_MAX_HEIGHT_PX}
+          label={t("dashboard.accounts.resizeLabel")}
+        >
+          {accountsPanel}
+        </ResizablePanel>
+      )}
     </section>
   ) : null;
 
@@ -534,6 +645,7 @@ export function DashboardPage() {
                 apiKeyOptions={apiKeyOptions}
                 modelOptions={modelOptions}
                 statusOptions={statusOptions}
+                upstreamOptions={upstreamOptions}
                 showApiKeyFilter={canReadApiKeys}
                 viewMode={requestLogViewMode}
                 onSearchChange={(search) => updateFilters({ search, offset: 0 })}
@@ -545,6 +657,7 @@ export function DashboardPage() {
                   updateFilters({ modelOptions: modelOptionsSelected, offset: 0 })
                 }
                 onStatusChange={(statuses) => updateFilters({ statuses, offset: 0 })}
+                onUpstreamChange={(upstreams) => updateFilters({ upstreams, offset: 0 })}
                 onConversationDismiss={handleConversationDismiss}
                 onReset={() =>
                   updateFilters({
@@ -554,6 +667,7 @@ export function DashboardPage() {
                     apiKeyIds: [],
                     modelOptions: [],
                     statuses: [],
+                    upstreams: [],
                     conversationId: null,
                     offset: 0,
                   })
@@ -568,6 +682,7 @@ export function DashboardPage() {
                 <RecentRequestsTable
                   requests={view.requestLogs}
                   accounts={overview?.accounts ?? []}
+                  modelSourceLabels={modelSourceLabels}
                   total={logPage.total}
                   limit={filters.limit}
                   offset={filters.offset}
@@ -586,9 +701,9 @@ export function DashboardPage() {
   ) : null;
 
   return (
-    <div className="animate-fade-in-up space-y-8">
+    <div className={fullscreenAccounts ? "flex min-h-0 flex-1 flex-col gap-4" : "animate-fade-in-up space-y-8"}>
       {/* Page header */}
-      <div className="flex items-start justify-between">
+      <div className={cn("flex-wrap items-start justify-between gap-3", fullscreenAccounts && view ? "hidden" : "flex shrink-0")}>
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">{t("dashboard.page.title")}</h1>
           <p className="mt-1 text-sm text-muted-foreground">
@@ -596,6 +711,14 @@ export function DashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          {fullscreenAccounts && !view ? (
+            <AccountViewModeToggle
+              value={accountViewMode}
+              onChange={setAccountViewMode}
+              fullscreen={fullscreenAccounts}
+              onFullscreenChange={handleFullscreenChange}
+            />
+          ) : null}
           {dashboardView === "request-logs" ? (
             <OverviewTimeframeSelect
               value={overviewTimeframe}
@@ -624,7 +747,7 @@ export function DashboardPage() {
 
       {errorMessage ? <AlertMessage variant="error">{errorMessage}</AlertMessage> : null}
 
-      {(dashboardQuery.isPending || dashboardQuery.isFetching) &&
+      {(dashboardQuery.isPending || dashboardQuery.isFetching || isSnapshotWarming(dashboardQuery.error)) &&
       !view &&
       displayedDashboardLoadError === null ? (
         <DashboardSkeleton />
@@ -656,6 +779,11 @@ export function DashboardPage() {
             {t("common.actions.retry")}
           </Button>
         </div>
+      ) : fullscreenAccounts ? (
+        <>
+          {snapshotStatus}
+          {accountsSection}
+        </>
       ) : splitViewEnabled ? (
         <div className="space-y-8" data-testid="dashboard-split-view">
           {/* Overview band: KPIs and usage share one row once the screen is wide enough. */}
@@ -670,6 +798,7 @@ export function DashboardPage() {
               {dashboardLayout.usage ? usageBlock : null}
             </div>
           ) : null}
+          {snapshotStatus}
           {/* Accounts on the left, request logs on the right. A hidden section must not leave an empty cell. */}
           {dashboardLayout.accounts || dashboardLayout.requestLogs ? (
             <div
@@ -687,6 +816,7 @@ export function DashboardPage() {
         <>
           <StatsGrid stats={view.stats} />
           {dashboardLayout.usage ? usageBlock : null}
+          {snapshotStatus}
           {dashboardLayout.accounts ? accountsSection : null}
           {dashboardLayout.requestLogs ? requestsSection : null}
         </>

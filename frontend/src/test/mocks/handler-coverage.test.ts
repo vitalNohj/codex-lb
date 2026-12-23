@@ -29,6 +29,7 @@ const EXPECTED_ENDPOINTS = [
 	"GET /api/dashboard/overview",
 	"GET /api/dashboard/projections",
 	"GET /api/dashboard/sync-status",
+	"GET /api/dashboard/request-activity",
 	"GET /api/request-logs",
 	"GET /api/request-logs/options",
 	// conversations
@@ -107,6 +108,7 @@ const EXPECTED_ENDPOINTS = [
 	"GET */api/settings/alias-pools/health",
 	"GET */api/settings/telemetry",
 	"PUT */api/settings/telemetry",
+	"POST /api/settings/telemetry/notice-ack",
 	"GET /api/settings/upstream-proxy",
 	"POST /api/settings/upstream-proxy/endpoints",
 	"POST /api/settings/upstream-proxy/endpoints/:endpointId/test",

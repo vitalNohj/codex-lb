@@ -44,11 +44,11 @@ def _service() -> SimpleNamespace:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age, busy, rotates", [(3299, False, False), (3300, False, True), (3500, True, False)])
+@pytest.mark.parametrize("age, busy, rotates", [(2699, False, False), (2700, False, True), (2900, True, False)])
 async def test_rotation_only_at_age_boundary_between_turns(monkeypatch, age, busy, rotates):
     monkeypatch.setattr(request_submit, "_service_get_settings", lambda: Settings(_env_file=None))
     session = _make_bridge_session()
-    session.upstream_connected_at = 4000 - age
+    session.connected_at = 4000 - age
     request = _request()
     if busy:
         session.pending_requests.append(_request())
@@ -73,7 +73,7 @@ async def test_rotation_honors_shorter_deployment_max_age(monkeypatch):
         lambda: Settings(_env_file=None, http_responses_session_bridge_upstream_max_age_seconds=1200),
     )
     session = _make_bridge_session()
-    session.upstream_connected_at = 2800
+    session.connected_at = 2800
     service = _service()
     async with session.lifecycle_lock:
         await _MIXIN._rotate_idle_http_bridge_upstream(service, session, request_state=_request())

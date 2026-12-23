@@ -8,6 +8,7 @@ import type { AccountSummary, SidecarAuthAccount } from "@/features/accounts/sch
 import type { DashboardOverview } from "@/features/dashboard/schemas";
 import {
   addUpstreamProxyPoolMember,
+  acknowledgeTelemetryNotice,
   createUpstreamProxyEndpoint,
   createUpstreamProxyPool,
   getClaudeSidecarQuota,
@@ -248,9 +249,20 @@ export function useTelemetryConsent(options?: { enabled?: boolean }) {
     },
   });
 
+  const acknowledgeTelemetryNoticeMutation = useMutation({
+    mutationFn: (noticeVersion: number) => acknowledgeTelemetryNotice(noticeVersion),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["settings", "telemetry"] });
+    },
+    onError: (error: Error) => {
+      toast.error(error.message || t("settings.telemetry.toasts.saveFailed"));
+    },
+  });
+
   return {
     telemetryConsentQuery,
     updateTelemetryConsentMutation,
+    acknowledgeTelemetryNoticeMutation,
   };
 }
 

@@ -429,8 +429,9 @@ class DashboardSettingsResponse(DashboardModel):
     auto_redeem_reset_credits_before_expiry: bool
     show_reset_credit_expiry_badge: bool
     routing_strategy: str = Field(
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$"
     )
+    subagent_account_preference: str = Field(pattern=r"^(off|parent_bound_only|always)$")
     relative_availability_power: float = Field(gt=0.0)
     relative_availability_top_k: int = Field(ge=1, le=20)
     single_account_id: str | None = None
@@ -463,7 +464,7 @@ class DashboardSettingsResponse(DashboardModel):
     limit_warmup_model: str = Field(min_length=1, max_length=128)
     limit_warmup_prompt: str = Field(min_length=1, max_length=512)
     limit_warmup_cooldown_seconds: int = Field(ge=60)
-    limit_warmup_exhausted_threshold_percent: float = Field(gt=0.0, le=100.0)
+    limit_warmup_exhausted_threshold_percent: float = Field(ge=0.0, le=100.0)
     limit_warmup_idle_threshold_percent: float = Field(gt=0.0, le=100.0)
     limit_warmup_min_available_percent: float = Field(gt=0.0, le=100.0)
     weekly_pace_working_days: str = _DEFAULT_WEEKLY_PACE_WORKING_DAYS
@@ -629,6 +630,7 @@ class DashboardSettingsResponse(DashboardModel):
     upstream_connect_timeout_seconds: float
     proxy_request_budget_seconds: float
     compact_request_budget_seconds: float
+    compact_request_budget_inherited_seconds: float
     transcription_request_budget_seconds: float
     stream_idle_timeout_seconds: float
     proxy_downstream_websocket_idle_timeout_seconds: float
@@ -716,7 +718,11 @@ class DashboardSettingsUpdateRequest(DashboardModel):
     show_reset_credit_expiry_badge: bool | None = None
     routing_strategy: str | None = Field(
         default=None,
-        pattern=r"^(usage_weighted|round_robin|capacity_weighted|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
+        pattern=r"^(usage_weighted|round_robin|capacity_weighted|weekly_first|relative_availability|fill_first|sequential_drain|reset_drain|single_account)$",
+    )
+    subagent_account_preference: str | None = Field(
+        default=None,
+        pattern=r"^(off|parent_bound_only|always)$",
     )
     relative_availability_power: float | None = Field(default=None, gt=0.0)
     relative_availability_top_k: int | None = Field(default=None, ge=1, le=20)
@@ -750,7 +756,7 @@ class DashboardSettingsUpdateRequest(DashboardModel):
     limit_warmup_model: str | None = Field(default=None, min_length=1, max_length=128)
     limit_warmup_prompt: str | None = Field(default=None, min_length=1, max_length=512)
     limit_warmup_cooldown_seconds: int | None = Field(default=None, ge=60)
-    limit_warmup_exhausted_threshold_percent: float | None = Field(default=None, gt=0.0, le=100.0)
+    limit_warmup_exhausted_threshold_percent: float | None = Field(default=None, ge=0.0, le=100.0)
     limit_warmup_idle_threshold_percent: float | None = Field(default=None, gt=0.0, le=100.0)
     limit_warmup_min_available_percent: float | None = Field(default=None, gt=0.0, le=100.0)
     weekly_pace_working_days: str | None = None

@@ -11,7 +11,14 @@ from app.core.clients.codex_version import CodexVersionCache
 from app.core.usage import metadata_scheduler as module
 from app.core.usage import pricing_catalog as catalog
 from app.core.usage.model_capabilities import ModelCapabilities
-from app.core.usage.pricing import DEFAULT_PRICING_MODELS, ModelPrice, get_pricing_for_model
+from app.core.usage.pricing import (
+    DEFAULT_PRICING_MODELS,
+    ModelPrice,
+    UsageTokens,
+    calculate_cost_from_usage,
+    calculate_cost_microdollars_from_usage,
+    get_pricing_for_model,
+)
 
 
 @pytest.fixture
@@ -32,7 +39,7 @@ async def test_refresh_persists_and_offline_restart_restores(setup, monkeypatch)
     )
     first = module.MetadataRefreshScheduler()
     await first._refresh()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     assert json.loads((setup / "pricing-cache.json").read_text())["models"]["gpt-test"]["input_per_1m"] == 3
     monkeypatch.setattr(catalog, "_prices", None)
     monkeypatch.setattr(module, "fetch_catalogs", AsyncMock(side_effect=ValueError("offline")))
@@ -40,7 +47,7 @@ async def test_refresh_persists_and_offline_restart_restores(setup, monkeypatch)
     monkeypatch.setattr(second, "_run_loop", AsyncMock())
     await second.start()
     await second._refresh()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     await second.stop()
     assert second._task is None
 
@@ -78,6 +85,38 @@ async def test_newer_bundle_beats_old_disk_cache(setup, monkeypatch):
     # Compatible legacy write rates supplement the bundle, as on cold startup.
     expected = catalog.merge_catalogs(bundled, DEFAULT_PRICING_MODELS)
     assert get_pricing_for_model("gpt-6-astra") == ("gpt-6-astra", expected["gpt-6-astra"])
+    assert (
+        calculate_cost_from_usage(UsageTokens(100000, 10000), bundled["gpt-6-astra"], service_tier="ultrafast") == 9.0
+    )
+    await scheduler.stop()
+
+
+async def test_offline_upgrade_bundle_overrides_post_oct16_pre_correction_cache(setup, monkeypatch):
+    # Pre-correction cache written after the previous Oct 16 bundle timestamp with old float artifacts.
+    pre_correction = json.loads(
+        catalog.encode_snapshot(
+            {
+                "gpt-5.4-nano-2026-03-17": ModelPrice(0.19999999999999998, 1.25, 0.02),
+                "gpt-fractional-only": ModelPrice(0.009999999999999999, 0.0),
+            }
+        )
+    )
+    pre_correction["updated_at"] = "2026-10-20T00:00:00+00:00"
+    (setup / "pricing-cache.json").write_text(json.dumps(pre_correction))
+
+    scheduler = module.MetadataRefreshScheduler()
+    monkeypatch.setattr(scheduler, "_run_loop", AsyncMock())
+    await scheduler.start()
+
+    nano = get_pricing_for_model("gpt-5.4-nano-2026-03-17")
+    assert nano is not None
+    assert nano[1].input_per_1m == 0.2
+    assert calculate_cost_microdollars_from_usage(UsageTokens(100, 0), nano[1]) == 20
+
+    # Genuinely fractional rates must keep truncating without general rounding.
+    fractional = get_pricing_for_model("gpt-fractional-only")
+    assert fractional is not None
+    assert calculate_cost_microdollars_from_usage(UsageTokens(100, 0), fractional[1]) == 0
     await scheduler.stop()
 
 
@@ -102,8 +141,27 @@ async def test_follower_refreshes_prices_without_running_backfill(setup, monkeyp
     await asyncio.wait_for(finished.wait(), timeout=1)
     await scheduler.stop()
     assert refreshed.is_set()
-    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9))
+    assert get_pricing_for_model("gpt-test") == ("gpt-test", ModelPrice(3, 9, cache_write_fallback_multiplier=1.0))
     backfill.assert_not_awaited()
+
+
+async def test_standard_only_disk_cache_keeps_ultrafast_prices_offline(setup, monkeypatch):
+    (setup / "pricing-cache.json").write_text(
+        catalog.encode_snapshot({"gpt-6-astra": ModelPrice(10, 50, 1, long_context_threshold_tokens=272000)})
+    )
+    monkeypatch.setattr(module, "fetch_catalogs", AsyncMock(side_effect=ValueError("offline")))
+    scheduler = module.MetadataRefreshScheduler()
+    monkeypatch.setattr(scheduler, "_run_loop", AsyncMock())
+    await scheduler.start()
+    await scheduler._refresh()
+    astra = get_pricing_for_model("gpt-6-astra")
+    assert astra is not None
+    assert calculate_cost_from_usage(UsageTokens(100000, 10000), astra[1], service_tier="ultrafast") == 9.0
+    assert calculate_cost_from_usage(UsageTokens(272001, 10000, 20000), astra[1], service_tier="ultrafast") == (
+        pytest.approx(34.98012)
+    )
+    await scheduler.stop()
+    assert scheduler._task is None
 
 
 async def test_compatible_partial_refresh_does_not_restart_backfill_cursor(setup, monkeypatch):
@@ -221,7 +279,7 @@ async def test_router_outage_does_not_stop_price_refresh_or_persist_local_overri
     )
     scheduler = module.MetadataRefreshScheduler()
     await scheduler._refresh()
-    assert get_pricing_for_model("gpt-6-astra")[1] == ModelPrice(1, 2)
+    assert get_pricing_for_model("gpt-6-astra")[1] == ModelPrice(1, 2, cache_write_fallback_multiplier=1.0)
     assert get_pricing_for_model("gpt-6.2-sol")[1] == DEFAULT_PRICING_MODELS["gpt-6.2-sol"]
     snapshot = json.loads((setup / "pricing-cache.json").read_text())["models"]
     assert snapshot["gpt-6-astra"]["input_per_1m"] == 1

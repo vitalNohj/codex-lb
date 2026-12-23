@@ -6,6 +6,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 import anyio
 from pydantic import TypeAdapter
@@ -76,6 +77,7 @@ class ModelRegistryExport:
 
 
 _BOOTSTRAP_WEBSOCKET_PREFERRED_MODEL_PATTERNS = (
+    "gpt-6-*",
     "gpt-5.6-*",
     "gpt-5.5",
     "gpt-5.5-*",
@@ -83,11 +85,34 @@ _BOOTSTRAP_WEBSOCKET_PREFERRED_MODEL_PATTERNS = (
     "gpt-5.4-*",
 )
 
+_ASTRA_MODEL_MESSAGES: dict[str, JsonValue] = json.loads(
+    Path(__file__).with_name("gpt-6-astra-model-messages.json").read_text(encoding="utf-8")
+)
+_ASTRA_INSTRUCTIONS = _ASTRA_MODEL_MESSAGES["instructions_template"]
+assert isinstance(_ASTRA_INSTRUCTIONS, str)
+
+
+def _bootstrap_model(payload: dict[str, JsonValue]) -> UpstreamModel:
+    model = TypeAdapter(UpstreamModel).validate_python(payload)
+    if model.slug != "gpt-6-astra":
+        return model
+    # The pinned Astra prompt is a packaged file, not an operator correction.
+    return replace(
+        model,
+        base_instructions=_ASTRA_INSTRUCTIONS,
+        raw={**model.raw, "model_messages": _ASTRA_MODEL_MESSAGES},
+    )
+
+
 # Bootstrap presentation/entitlement data lives beside local model corrections.
 # Live account catalogs still determine actual routability.
-_BOOTSTRAP_STATIC_MODELS = tuple(
-    TypeAdapter(UpstreamModel).validate_python(payload) for payload in codex_bootstrap_payloads()
+_BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = tuple(
+    _bootstrap_model(payload) for payload in codex_bootstrap_payloads()
 )
+
+# Telemetry allowlist: these slugs are shipped by the application and cannot
+# contain operator-configured models from the live registry snapshot.
+BOOTSTRAP_MODEL_SLUGS = frozenset(model.slug for model in _BOOTSTRAP_STATIC_MODELS)
 
 
 # Speed/service-tier metadata must aggregate (union) when the same slug is
@@ -247,6 +272,22 @@ class ModelRegistry:
     def note_applied_content_hash(self, content_hash: str | None) -> None:
         self._applied_content_hash = content_hash
 
+    def _with_astra_bootstrap_model_messages(
+        self, metadata_models: dict[str, UpstreamModel]
+    ) -> dict[str, UpstreamModel]:
+        """Backfill pinned Astra model_messages on persisted bootstrap metadata."""
+        bootstrap_astra = self._bootstrap_models.get("gpt-6-astra")
+        existing_astra = metadata_models.get("gpt-6-astra")
+        if bootstrap_astra is None or existing_astra is None or "model_messages" in existing_astra.raw:
+            return metadata_models
+        upgraded = dict(metadata_models)
+        upgraded["gpt-6-astra"] = replace(
+            existing_astra,
+            base_instructions=existing_astra.base_instructions or bootstrap_astra.base_instructions,
+            raw={**existing_astra.raw, "model_messages": _ASTRA_MODEL_MESSAGES},
+        )
+        return upgraded
+
     async def export_state(self) -> ModelRegistryExport:
         async with self._lock:
             return ModelRegistryExport(snapshot=self._snapshot, metadata_models=self._metadata_models)
@@ -255,7 +296,11 @@ class ModelRegistry:
         """Replace the registry state with a decoded persisted snapshot."""
         async with self._lock:
             self._snapshot = state.snapshot
-            self._metadata_models = state.metadata_models
+            self._metadata_models = (
+                self._with_astra_bootstrap_model_messages(state.metadata_models)
+                if state.metadata_models is not None
+                else None
+            )
             self._applied_content_hash = content_hash
 
     def get_snapshot(self) -> ModelRegistrySnapshot | None:
@@ -669,11 +714,13 @@ class ModelRegistry:
                 }
                 bootstrap_floor_active = per_account_results is not None and not authoritative_account_catalogs
 
-                metadata_models = {
-                    slug: model
-                    for slug, model in (self._metadata_models or self._bootstrap_models).items()
-                    if slug in self._bootstrap_models
-                }
+                metadata_models = self._with_astra_bootstrap_model_messages(
+                    {
+                        slug: model
+                        for slug, model in (self._metadata_models or self._bootstrap_models).items()
+                        if slug in self._bootstrap_models
+                    }
+                )
                 if per_account_results is not None:
                     account_metadata_models: dict[str, UpstreamModel] = {}
                     for _account_id, (_plan_type, account_models) in per_account_results.items():
@@ -709,9 +756,15 @@ def get_model_registry() -> ModelRegistry:
     return _model_registry
 
 
+def is_codex_shell_command_model(model: UpstreamModel) -> bool:
+    return model.raw.get("shell_type") == "shell_command"
+
+
 def is_public_model(model: UpstreamModel, allowed_models: set[str] | None) -> bool:
-    if not model.supported_in_api:
-        return False
     if allowed_models is None:
-        return True
-    return model.slug in allowed_models
+        return model.supported_in_api
+    if model.slug not in allowed_models:
+        return False
+    # An explicit allowlist entry opts a Codex shell-command model in even when
+    # upstream flags it API-unsupported; "all models" keeps upstream's flag.
+    return model.supported_in_api or is_codex_shell_command_model(model)

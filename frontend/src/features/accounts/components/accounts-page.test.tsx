@@ -9,6 +9,10 @@ import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
 import { ADMIN_PERMISSIONS, createUpstreamProxyAdmin } from "@/test/mocks/factories";
 import type { AccountSummary } from "@/features/accounts/schemas";
 
+vi.mock("@/features/accounts/components/account-routing-observation", () => ({
+  AccountRoutingObservation: () => <div>Local routing observation</div>,
+}));
+
 vi.mock("@/features/accounts/hooks/use-accounts", () => ({
   useAccounts: vi.fn(),
   useAccountTrends: vi.fn(() => ({ data: null })),
@@ -90,9 +94,11 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     deleteMutation: idleMutation(),
     exportAuthMutation: idleMutation(),
     setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
     limitWarmupMutation: idleMutation(),
     routingPolicyMutation: idleMutation(),
     updateMutation: idleMutation(),
+    redeemAllResetCreditsMutation: idleMutation(),
   } as unknown as ReturnType<typeof useAccounts>);
 }
 
@@ -119,6 +125,17 @@ function account(overrides: Partial<AccountSummary>): AccountSummary {
 }
 
 describe("AccountsPage", () => {
+  it("blocks subscription editing across account remounts while a save is pending", () => {
+    const accounts = [account({ accountId: "acc-a", displayName: "Account A" }), account({ accountId: "acc-b", displayName: "Account B" })];
+    mockAccountsQuery(accounts);
+    const result = (mockedUseAccounts as () => ReturnType<typeof useAccounts>)();
+    mockedUseAccounts.mockReturnValue({ ...result, subscriptionInfoMutation: { ...idleMutation(), isPending: true } });
+    const view = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "Subscription" })).toBeDisabled();
+    view.unmount();
+    render(<MemoryRouter initialEntries={["/accounts?account=acc-b"]}><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "Subscription" })).toBeDisabled();
+  });
   beforeEach(() => {
     // The auth store starts least-privilege; these cases exercise admin actions.
     useAuthStore.setState({
@@ -135,6 +152,7 @@ describe("AccountsPage", () => {
   });
 
   afterEach(() => {
+    localStorage.removeItem("codex-lb-account-sort");
     vi.restoreAllMocks();
     useAuthStore.setState({ role: "admin", permissions: ADMIN_PERMISSIONS, canWrite: true });
   });
@@ -218,6 +236,46 @@ describe("AccountsPage", () => {
     expect(screen.getByRole("button", { name: "Need help?" })).toBeInTheDocument();
   });
 
+  it("combines the plan filter with status and search", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "plus-active", displayName: "Plus Active" }),
+      account({ accountId: "plus-paused", displayName: "Plus Paused", status: "paused" }),
+      account({ accountId: "free-active", displayName: "Free Active", planType: "free" }),
+    ]);
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by plan" }));
+    await user.click(screen.getByRole("option", { name: "Plus" }));
+    await user.click(screen.getByRole("combobox", { name: "Filter accounts by status" }));
+    await user.click(screen.getByRole("option", { name: "Active" }));
+
+    expect(list.getByText("Plus Active")).toBeInTheDocument();
+    expect(list.queryByText("Plus Paused")).not.toBeInTheDocument();
+    expect(list.queryByText("Free Active")).not.toBeInTheDocument();
+    await user.type(screen.getByPlaceholderText("Search accounts..."), "free");
+    expect(list.getByText("No matching accounts")).toBeInTheDocument();
+  });
+
+  it("restores the selected sort when the page is remounted", async () => {
+    const user = userEvent.setup();
+    mockAccountsQuery([
+      account({ accountId: "alpha", displayName: "Alpha" }),
+      account({ accountId: "zulu", displayName: "Zulu" }),
+    ]);
+    const page = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    await user.click(screen.getByRole("combobox", { name: "Sort accounts" }));
+    await user.click(screen.getByRole("option", { name: "Name (Z-A)" }));
+    page.unmount();
+
+    render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+
+    expect(screen.getByRole("combobox", { name: "Sort accounts" })).toHaveTextContent("Name (Z-A)");
+    const list = within(screen.getByTestId("account-list-scroll-region"));
+    expect(list.getAllByText(/^(Alpha|Zulu)$/).map((element) => element.textContent)).toEqual(["Zulu", "Alpha"]);
+  });
+
   it("defaults the selected account to the first account after display sorting", () => {
     mockedUseAccounts.mockReturnValue({
       accountsQuery: {
@@ -248,6 +306,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -290,6 +349,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -336,6 +396,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -393,6 +454,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -416,7 +478,7 @@ describe("AccountsPage", () => {
     });
   });
 
-  it("keeps force probe as an immediate action", async () => {
+  it("opens an account test and sends the selected model in completion mode", async () => {
     const user = userEvent.setup();
     const probe = vi.fn().mockResolvedValue({
       status: "probed",
@@ -428,6 +490,9 @@ describe("AccountsPage", () => {
       secondaryUsedPercentAfter: 19,
       accountStatusBefore: "active",
       accountStatusAfter: "active",
+      model: "gpt-6-astra",
+      outcome: "completed",
+      latencyMs: 123,
     });
 
     mockedUseAccounts.mockReturnValue({
@@ -456,6 +521,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -467,9 +533,13 @@ describe("AccountsPage", () => {
       </MemoryRouter>,
     );
 
-    await user.click(screen.getByRole("button", { name: "Force probe" }));
+    await user.click(screen.getByRole("button", { name: "Test account" }));
+    expect(probe).not.toHaveBeenCalled();
+    await user.type(screen.getByRole("textbox", { name: "Model (optional)" }), "gpt-6-astra");
+    await user.click(screen.getByRole("button", { name: "Run test" }));
 
-    expect(probe).toHaveBeenCalledWith({ accountId: "acc-probe" });
+    expect(probe).toHaveBeenCalledWith({ accountId: "acc-probe", model: "gpt-6-astra", mode: "completion" });
+    expect(await screen.findByText("Response completed")).toBeInTheDocument();
     expect(screen.queryByRole("alertdialog", { name: "Reset usage" })).not.toBeInTheDocument();
   });
 });

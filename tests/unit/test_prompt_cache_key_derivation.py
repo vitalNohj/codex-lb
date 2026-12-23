@@ -110,7 +110,7 @@ class TestAppendStability:
             assert anchor.sticky_key == first, f"key moved on turn {turn}"
             assert anchor.outcome == DERIVATION_OUTCOME_ANCHOR_HIT
 
-    def test_json_mode_note_keeps_same_session_key_and_separates_sessions(self):
+    def test_json_mode_instruction_keeps_same_session_key_and_separates_sessions(self):
         def json_mode_turn(first_user: str, *later: JsonValue) -> ResponsesRequest:
             return ResponsesRequest.model_validate(
                 {
@@ -132,14 +132,14 @@ class TestAppendStability:
 
         api_key = _make_api_key()
         # Past the anchor acceptance floor (see test_key_is_stable_across_a_growing_transcript)
-        # the note sits at the same place every turn, so the key holds.
+        # the JSON instruction stays first in the input every turn, so the key holds.
         turn2 = json_mode_turn("review file a", *exchanges(2))
         turn3 = json_mode_turn("review file a", *exchanges(3))
         turn4 = json_mode_turn("review file a", *exchanges(4))
         other_session = json_mode_turn("review file b", *exchanges(2))
 
-        first_item = cast(list[dict[str, list[JsonValue]]], turn2.input)[0]
-        assert first_item["content"][0] == {"type": "input_text", "text": "Respond in JSON."}
+        first_item = cast(list[JsonValue], turn2.input)[0]
+        assert first_item == {"role": "developer", "content": "Answer in JSON."}
         key = _derive_prompt_cache_key(turn2, api_key)
         assert _derive_prompt_cache_key(turn3, api_key) == key
         assert _derive_prompt_cache_key(turn4, api_key) == key
@@ -200,6 +200,36 @@ class TestAppendStability:
         first = _derive_prompt_cache_key(_request([*base, _user("t=1")]), api_key)
         second = _derive_prompt_cache_key(_request([*base, _user("t=1"), _assistant("ok"), _user("t=2")]), api_key)
         assert second == first
+
+
+class TestJsonModeInstruction:
+    def test_key_is_stable_across_a_growing_json_mode_thread(self) -> None:
+        """A retained JSON instruction stays in the prefix of an anchored thread."""
+
+        def json_mode_turn(items: Sequence[object]) -> ResponsesRequest:
+            return ResponsesRequest.model_validate(
+                {
+                    "model": "gpt-5.4",
+                    "input": [{"role": "system", "content": "Answer in JSON."}, *items],
+                    "text": {"format": {"type": "json_object"}},
+                }
+            )
+
+        api_key = _make_api_key()
+        # Start with enough history for the four-item anchor overlap floor,
+        # independently of the retained JSON instruction.
+        items: list[object] = [_env_item(), _user("review file a"), _assistant("{}"), _user("review file b")]
+        opening = json_mode_turn(items)
+        assert isinstance(opening.input, list)
+        assert opening.input[0] == {"role": "developer", "content": "Answer in JSON."}
+        initial = _derive_prompt_cache_key(opening, api_key)
+        assert initial is not None
+        items = [*items, _assistant("{}"), _user("continue 0")]
+        assert _derive_prompt_cache_key(json_mode_turn(items), api_key) == initial
+        for turn in range(1, 5):
+            text = "add a date field to that json" if turn == 2 else f"continue {turn}"
+            items = [*items, _assistant("{}"), _user(text)]
+            assert _derive_prompt_cache_key(json_mode_turn(items), api_key) == initial
 
 
 class TestLeadingTrimStability:

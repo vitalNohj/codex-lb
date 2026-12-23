@@ -80,6 +80,7 @@ type ApiKeyCreateDraft = {
   transportPolicyOverride: TransportPolicyOverride | null;
   applyToCodexModel: boolean;
   rateLimitAsPaymentRequired: boolean;
+  autoEnableAstraNotes: boolean;
 };
 
 const initialApiKeyCreateDraft: ApiKeyCreateDraft = {
@@ -98,6 +99,7 @@ const initialApiKeyCreateDraft: ApiKeyCreateDraft = {
   transportPolicyOverride: null,
   applyToCodexModel: false,
   rateLimitAsPaymentRequired: false,
+  autoEnableAstraNotes: false,
 };
 
 function apiKeyCreateDraftReducer(
@@ -125,6 +127,7 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
       name: values.name,
       allowedModels: draft.selectedModels.length > 0 ? draft.selectedModels : undefined,
       applyToCodexModel: draft.applyToCodexModel,
+      autoEnableAstraNotes: draft.autoEnableAstraNotes,
       ...(draft.selectedAccountIds.length > 0 ? { assignedAccountIds: draft.selectedAccountIds } : {}),
       ...(draft.selectedSourceIds.length > 0 ? { assignedSourceIds: draft.selectedSourceIds } : {}),
       usageSections: draft.usageSections,
@@ -195,6 +198,24 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
               </label>
             </div>
 
+            <div className="flex items-start gap-2 rounded-md border p-2 text-sm">
+              <Checkbox
+                id="create-api-key-astra-notes"
+                className="mt-0.5"
+                checked={draft.autoEnableAstraNotes}
+                onCheckedChange={(checked) => updateDraft({ autoEnableAstraNotes: checked === true })}
+                aria-describedby="create-api-key-astra-notes-description"
+              />
+              <div className="space-y-1">
+                <label htmlFor="create-api-key-astra-notes" className="cursor-pointer">
+                  {t("apiKeys.form.astraNotes")}
+                </label>
+                <p id="create-api-key-astra-notes-description" className="text-xs text-muted-foreground">
+                  {t("apiKeys.form.astraNotesDescription")}
+                </p>
+              </div>
+            </div>
+
             <div className="space-y-1">
               <p className="text-sm font-medium">{t("apiKeys.form.assignedAccounts")}</p>
               <AccountMultiSelect value={draft.selectedAccountIds} onChange={(selectedAccountIds) => updateDraft({ selectedAccountIds })} />
@@ -246,6 +267,7 @@ function ApiKeyCreateForm({ busy, onClose, onSubmit }: ApiKeyCreateFormProps) {
                   <SelectItem value="xhigh">{t("common.reasoning.xhigh")}</SelectItem>
                   <SelectItem value="max">{t("common.reasoning.max")}</SelectItem>
                   <SelectItem value="ultra">{t("common.reasoning.ultra")}</SelectItem>
+                  <SelectItem value="persistent">{t("common.reasoning.persistent")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>

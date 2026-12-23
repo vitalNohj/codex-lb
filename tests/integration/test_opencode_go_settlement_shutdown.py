@@ -93,6 +93,22 @@ async def _no_leaked_tasks():
     await _cancel_remaining_settlements()
 
 
+@pytest.fixture(autouse=True)
+def _schema_from_fixture(monkeypatch):
+    """``_reset_db_state`` builds the schema from the models, so skip migrations.
+
+    Same as the shared ``app_instance`` fixture: a schema without an Alembic
+    ledger is not a database that startup migrations accept.
+    """
+
+    import app.main as app_main
+
+    async def _noop_init_db() -> None:
+        return None
+
+    monkeypatch.setattr(app_main, "init_db", _noop_init_db)
+
+
 @pytest.mark.asyncio
 async def test_a_pending_reservation_settles_once_during_lifespan_shutdown(_reset_db_state):
     """The gap this closes, against a real reserved reservation.

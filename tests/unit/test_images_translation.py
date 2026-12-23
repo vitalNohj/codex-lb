@@ -110,7 +110,7 @@ class TestImagesGenerationToResponsesRequest:
         tool = _tool(responses)
         assert tool["partial_images"] == 2
         # ``n`` is dropped from the tool config; see the docstring on
-        # _build_image_generation_tool. The Images-API layer enforces n bounds.
+        # _image_tool_request. The Images-API layer enforces n bounds.
         assert "n" not in tool
         assert tool["size"] == "1024x1024"
         assert tool["quality"] == "low"
@@ -145,7 +145,7 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(png_bytes, "image/png")],
+            images=[images_service.image_data_url(png_bytes, "image/png")],
             mask=None,
         )
         # Exactly one input message containing the prompt and one input_image
@@ -165,8 +165,8 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(b"image-bytes", "image/png")],
-            mask=(b"mask-bytes", "image/png"),
+            images=[images_service.image_data_url(b"image-bytes", "image/png")],
+            mask=images_service.image_data_url(b"mask-bytes", "image/png"),
         )
         content = _content_list(_input_msg(responses))
         # Prompt picks up the mask hint.
@@ -203,7 +203,7 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(b"data", "image/png")],
+            images=[images_service.image_data_url(b"data", "image/png")],
             mask=None,
         )
         assert _tool(responses)["input_fidelity"] == "high"
@@ -278,8 +278,8 @@ class TestResolveImageRelayOptions:
         assert _relay().model == "gpt-5.5"
 
     def test_cold_registry_uses_the_bootstrap_host(self) -> None:
-        # The bootstrap catalog has no gpt-6-luna, so the existing order applies.
-        assert _relay().model == "gpt-5.6-luna"
+        # The bootstrap catalog has no gpt-6-luna, so the next image host applies.
+        assert _relay().model == "gpt-5.6-sol"
 
     @pytest.mark.asyncio
     async def test_default_effort_never_fails_the_request(self) -> None:
@@ -323,9 +323,9 @@ class TestResolveImageRelayOptions:
 
     @pytest.mark.asyncio
     async def test_default_relay_for_edits_skips_text_only_candidates(self) -> None:
-        await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-luna"))
+        await _serve(_catalog_model("gpt-6-luna", modalities=("text",)), _catalog_model("gpt-5.6-sol"))
         assert _relay().model == "gpt-6-luna"
-        assert _relay(has_input_images=True).model == "gpt-5.6-luna"
+        assert _relay(has_input_images=True).model == "gpt-5.6-sol"
 
     @pytest.mark.asyncio
     async def test_unknown_modalities_do_not_block_edits(self) -> None:
@@ -335,12 +335,12 @@ class TestResolveImageRelayOptions:
 
     @pytest.mark.asyncio
     async def test_edit_refuses_a_text_only_last_resort_relay(self) -> None:
-        await _serve(_catalog_model("gpt-5.6-luna", modalities=("text",)))
-        assert _relay().model == "gpt-5.6-luna"
+        await _serve(_catalog_model("gpt-5.6-sol", modalities=("text",)))
+        assert _relay().model == "gpt-5.6-sol"
         with pytest.raises(ClientPayloadError) as exc_info:
             _relay(has_input_images=True)
         assert exc_info.value.param == "relay_model"
-        assert "The default relay model 'gpt-5.6-luna' does not accept input images" in str(exc_info.value)
+        assert "The default relay model 'gpt-5.6-sol' does not accept input images" in str(exc_info.value)
 
     @pytest.mark.parametrize(
         ("fields", "param", "message"),
@@ -413,7 +413,7 @@ class TestRelayRequestShape:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-6-sol",
-            images=[(b"data", "image/png")],
+            images=["data:image/png;base64,ZGF0YQ=="],
             mask=None,
             prompt_mode="rewrite",
             reasoning_effort="high",

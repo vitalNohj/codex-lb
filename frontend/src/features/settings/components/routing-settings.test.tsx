@@ -39,6 +39,16 @@ const BASE_SETTINGS: DashboardSettings = {
 };
 
 describe("RoutingSettings", () => {
+  it("saves the weekly subscription first strategy", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(<RoutingSettings settings={BASE_SETTINGS} busy={false} onSave={onSave} />);
+
+    await user.click(screen.getByRole("button", { name: /Weekly subscription first/i }));
+
+    expect(onSave).toHaveBeenCalledWith({ routingStrategy: "weekly_first" });
+  });
+
   it("saves per-account capacity limits including zero for unlimited", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
@@ -756,6 +766,55 @@ describe("RoutingSettings", () => {
     });
   });
 
+  it("rejects an empty warm-up exhausted threshold", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <RoutingSettings
+        settings={{
+          ...BASE_SETTINGS,
+          limitWarmupEnabled: true,
+          limitWarmupExhaustedThresholdPercent: 50,
+        }}
+        busy={false}
+        onSave={onSave}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText("Min usage percent"));
+
+    expect(screen.getByRole("button", { name: "Save warm-up settings" })).toBeDisabled();
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("saves an explicit zero warm-up exhausted threshold", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(
+      <RoutingSettings
+        settings={{
+          ...BASE_SETTINGS,
+          limitWarmupEnabled: true,
+          limitWarmupExhaustedThresholdPercent: 50,
+        }}
+        busy={false}
+        onSave={onSave}
+      />,
+    );
+
+    await user.clear(screen.getByLabelText("Min usage percent"));
+    await user.type(screen.getByLabelText("Min usage percent"), "0");
+    await user.click(screen.getByRole("button", { name: "Save warm-up settings" }));
+
+    expect(onSave).toHaveBeenCalledWith({
+      limitWarmupModel: "auto",
+      limitWarmupPrompt: "Say OK.",
+      limitWarmupExhaustedThresholdPercent: 0,
+      limitWarmupIdleThresholdPercent: 1,
+      limitWarmupCooldownSeconds: 3600,
+    });
+  });
+
   it("rejects invalid warm-up exhausted thresholds", async () => {
     const user = userEvent.setup();
     const onSave = vi.fn().mockResolvedValue(undefined);
@@ -792,7 +851,7 @@ describe("RoutingSettings", () => {
     expect(onSave).toHaveBeenCalledWith({
       limitWarmupModel: "auto",
       limitWarmupPrompt: "Say OK.",
-      limitWarmupExhaustedThresholdPercent: 99,
+      limitWarmupExhaustedThresholdPercent: 0,
       limitWarmupIdleThresholdPercent: 2.5,
       limitWarmupCooldownSeconds: 3600,
     });
@@ -842,6 +901,19 @@ describe("RoutingSettings", () => {
     );
 
     expect(screen.getAllByText("Fill first").length).toBeGreaterThan(0);
+  });
+
+  it("saves the parent-bound-only subagent preference", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    renderWithProviders(<RoutingSettings settings={BASE_SETTINGS} busy={false} onSave={onSave} />);
+
+    await user.click(screen.getByRole("combobox", { name: "Subagent account preference" }));
+    await user.click(await screen.findByRole("option", { name: "Only when parent uses previous response IDs" }));
+
+    expect(onSave).toHaveBeenCalledWith({
+      subagentAccountPreference: "parent_bound_only",
+    });
   });
 
   it("explains routing strategy trade-offs and account-safety guidance", () => {

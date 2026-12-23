@@ -23,4 +23,4 @@ def test_ci_uses_1_32_minimum_and_1_35_baseline() -> None:
     assert "set -e -o pipefail" in makefile
     assert "for version in 1.32.0 1.35.0" in makefile
     assert '-kubernetes-version "$${version}"' in makefile
-    assert "kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.0 --wait 120s" in makefile
+    assert "kind create cluster --name codex-lb-smoke --image kindest/node:v1.35.8 --wait 120s" in makefile

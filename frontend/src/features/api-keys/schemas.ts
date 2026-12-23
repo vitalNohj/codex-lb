@@ -7,7 +7,7 @@ export const LIMIT_WINDOWS = ["daily", "weekly", "monthly", "5h", "7d", "lifetim
 export type LimitType = (typeof LIMIT_TYPES)[number];
 export type LimitWindowType = (typeof LIMIT_WINDOWS)[number];
 
-export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 export type ReasoningEffortType = (typeof REASONING_EFFORTS)[number];
 export const ENFORCED_REASONING_EFFORTS = ["none", ...REASONING_EFFORTS] as const;
 
@@ -73,6 +73,7 @@ export const ApiKeySchema = z.object({
   keyPrefix: z.string(),
   allowedModels: z.array(z.string()).nullable(),
   applyToCodexModel: z.boolean().default(false),
+  autoEnableAstraNotes: z.boolean().default(false),
   enforcedModel: z.string().nullable().default(null),
   allowedReasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).nullable().default(null),
   trafficClass: z
@@ -115,6 +116,7 @@ export const ApiKeyCreateRequestSchema = z.object({
   name: z.string().min(1).max(128),
   allowedModels: z.array(z.string()).optional(),
   applyToCodexModel: z.boolean().optional(),
+  autoEnableAstraNotes: z.boolean().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
   transportPolicyOverride: z.enum(TRANSPORT_POLICY_OVERRIDES).nullable().optional(),
   rateLimitAsPaymentRequired: z.boolean().optional(),
@@ -142,6 +144,7 @@ export const ApiKeyUpdateRequestSchema = z.object({
   name: z.string().min(1).max(128).optional(),
   allowedModels: z.array(z.string()).nullable().optional(),
   applyToCodexModel: z.boolean().optional(),
+  autoEnableAstraNotes: z.boolean().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
   transportPolicyOverride: z.enum(TRANSPORT_POLICY_OVERRIDES).nullable().optional(),
   rateLimitAsPaymentRequired: z.boolean().optional(),
@@ -176,6 +179,7 @@ export const ModelItemSchema = z.object({
   id: z.string(),
   name: z.string(),
   sourceOnly: z.boolean().default(false),
+  apiUnsupported: z.boolean().default(false),
   supportedReasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).default([]),
   defaultReasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
 });

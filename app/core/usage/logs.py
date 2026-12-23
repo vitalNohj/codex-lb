@@ -19,6 +19,7 @@ from app.db.models import CostSource
 # so only statuses outside this tuple count as errors.
 SUCCESS_STATUS = "success"
 CANCELLED_STATUS = "cancelled"
+CONTROLLED_INTERRUPTION_ERROR_CODE = "interrupted"
 NON_ERROR_STATUSES: tuple[str, ...] = (SUCCESS_STATUS, CANCELLED_STATUS)
 # The error code cancelled rows carry; excluded read-side from historical
 # error-satellite rollup rows that were folded under the legacy
@@ -41,6 +42,9 @@ class RequestLogLike(Protocol):
 
     @property
     def cached_input_tokens(self) -> int | None: ...
+
+    @property
+    def cache_write_input_tokens(self) -> int | None: ...
 
     @property
     def reasoning_tokens(self) -> int | None: ...

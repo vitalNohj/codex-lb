@@ -25,6 +25,7 @@ from app.core.clients.rate_limit_reset_credits import (
 )
 from app.core.config.settings_cache import get_settings_cache
 from app.core.openai.models import OpenAIResponsePayload
+from app.core.usage.credit_pricing import CREDIT_SCALE
 from app.core.utils.time import utcnow
 from app.db.models import ApiKeyLimit, LimitType, LimitWindow
 from app.db.session import SessionLocal
@@ -266,8 +267,8 @@ async def test_codex_usage_shows_shared_key_its_own_cost_and_credit_budgets(asyn
                     api_key_id=key_id,
                     limit_type=LimitType.CREDITS,
                     limit_window=LimitWindow.FIVE_HOURS,
-                    max_value=100,
-                    current_value=30,
+                    max_value=100 * CREDIT_SCALE,
+                    current_value=30 * CREDIT_SCALE,
                     model_filter=None,
                     reset_at=now + timedelta(hours=5),
                 ),

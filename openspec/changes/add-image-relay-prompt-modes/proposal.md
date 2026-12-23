@@ -18,7 +18,7 @@ and its reasoning effort per image.
   complete, detailed image prompt, keep every requested detail and exact
   quoted text, and call `image_generation` once with it.
 - The default relay model becomes `gpt-6-luna` when the catalog serves it,
-  else the existing `gpt-5.6-luna` / `gpt-5.5` order.
+  else the internal Images host order (`gpt-5.6-sol`, `gpt-6-astra`, `gpt-5.5`).
 - The internal request now sends `reasoning.effort`: `low` by default for
   `verbatim`, `medium` for `rewrite`.
 - Bad values return 400 `invalid_request_error` with `param` set to the

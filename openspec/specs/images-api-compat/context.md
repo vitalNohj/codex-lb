@@ -5,11 +5,41 @@
 codex-lb exposes OpenAI-compatible `/v1/images/*` endpoints and Codex-native
 aliases below `/backend-api/codex/images/*`. The native aliases let Codex's
 built-in `$imagegen` tool use the same account selection, validation, usage
-accounting, and response pipeline as other image clients.
+accounting and validation as other image clients. For non-streaming GPT Image 2 the proxy calls Codex Images directly. Streaming and legacy requests still use Responses.
 
 Codex client setup is part of this compatibility boundary. A working server
 route is insufficient when a custom-provider gateway hides the image tool
 before it makes an HTTP request.
+
+## Model discovery and direct API example
+
+`GET /v1/models` and `GET /backend-api/codex/models` expose catalog models;
+they do not enumerate every model accepted by the Images compatibility
+adapter. An absent `gpt-image-2` entry therefore does not, by itself, mean
+that image generation is unavailable. The public Images model defaults to
+`gpt-image-2`; the internal Responses host model is selected separately.
+
+For a deployment exposing the Images routes, this direct request generates
+one image and saves the JSON response (including `data[0].b64_json`):
+
+```bash
+curl --fail-with-body http://127.0.0.1:2455/v1/images/generations \
+  -H "Authorization: Bearer ${CODEX_LB_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-image-2","prompt":"A blue ceramic mug on a wooden table","n":1,"size":"1024x1024","quality":"medium"}' \
+  -o image-response.json
+```
+
+Use a key issued by your deployment when API-key authentication is enabled;
+omit the Authorization header when authentication is disabled. Successful
+requests consume upstream quota. A catalog entry is not proof of account
+entitlement, and a key's model allowlist still applies to Images requests.
+
+When diagnosing failures, distinguish an unavailable route in an older
+deployment from authentication/model-policy errors and upstream host or account
+errors. If the direct API works but Codex does not expose `$imagegen`, check
+the provider eligibility and session initialization notes below instead of
+adding a catalog model or hardcoding the internal host.
 
 ## Codex provider eligibility
 
@@ -96,12 +126,17 @@ keeps `requires_openai_auth = true` does not activate the actor-authorized path.
 
 ## Internal host compatibility
 
-Images and default account probes prefer `gpt-5.6-luna`, then `gpt-5.5`,
-using registry plan visibility and suppression. With neither candidate available,
-they default to Luna. For example, a stale catalog still advertising both now
-selects Luna rather than the withdrawn host reported in #2134. Visibility does
-not establish account entitlement. Existing errors are preserved; no host retry
-is performed. Public image models and explicit account-probe models are unchanged.
+Codex `gpt-image-2` requests that do not stream and set no relay field go to the
+native Images endpoint and do not select a text host. Every other Images request
+uses the Responses adapter, which selects a host. It prefers `gpt-6-luna`, then
+`gpt-5.6-sol`, `gpt-6-astra` and `gpt-5.5`, using registry plan visibility and
+suppression. Requests with input images skip a host whose catalog entry lists no
+image input. For account-scoped API keys, host selection considers only
+candidates compatible with the key's selectable assigned accounts. With no
+candidate visible, they default to `gpt-5.6-sol`. Default account probes retain
+their separate Luna-then-5.5 selection. Visibility does not establish account
+entitlement. Existing errors are preserved; no host retry is performed. Public
+image models and explicit account-probe models are unchanged.
 
 ## Relay prompt modes
 

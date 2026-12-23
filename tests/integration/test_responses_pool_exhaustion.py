@@ -424,7 +424,7 @@ async def test_image_bypass_does_not_retry_an_incomplete_stream(async_client, mo
     _install_native_upstreams(monkeypatch, frames)
 
     async def unexpected_bridge(*args, **kwargs):
-        pytest.fail("image input must use the raw route even when the bridge is enabled")
+        pytest.fail("an image type the bridge does not admit must use the raw route")
 
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", unexpected_bridge)
     response = await async_client.post(
@@ -433,7 +433,7 @@ async def test_image_bypass_does_not_retry_an_incomplete_stream(async_client, mo
         json={
             **_RESPONSES,
             "input": [
-                {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]}
+                {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/gif;base64,AA=="}]}
             ],
         },
     )

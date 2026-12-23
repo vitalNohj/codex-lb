@@ -258,7 +258,7 @@ async def test_smart_bridge_required_owner_policy(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["owner-lost", "catalog-exclusion", "foreign-key"])
+@pytest.mark.parametrize("case", ["owner-lost", "catalog-exclusion", "foreign-key", "foreign-key-one-account"])
 async def test_smart_session_verified_full_resend_respects_policy(
     async_client: AsyncClient, scenario: Scenario, case: str
 ) -> None:
@@ -280,7 +280,10 @@ async def test_smart_session_verified_full_resend_respects_policy(
     else:
         # Do not supply the session alias here: only the other key owns this
         # previous response. A fully itemized body is not proof of ownership.
-        _, headers = await _scoped_key(async_client, scenario.peer, name="foreign-owner-policy-key")
+        # Two possible owners fail closed. A key with one account can only
+        # use that account, so its request goes there.
+        scope = (scenario.peer,) if case == "foreign-key-one-account" else (scenario.owner, scenario.peer)
+        _, headers = await _scoped_key(async_client, *scope, name="foreign-owner-policy-key")
         body["previous_response_id"] = scenario.previous_response["id"]
 
     response = await async_client.post("/v1/responses", headers=headers, json=body)
@@ -292,6 +295,9 @@ async def test_smart_session_verified_full_resend_respects_policy(
         assert response.status_code == 502, response.text
         assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
         assert [account for account, _ in scenario.opened] == [scenario.owner]
+    elif case == "foreign-key-one-account":
+        assert response.status_code == 200, response.text
+        assert [account for account, _ in scenario.opened] == [scenario.owner, scenario.peer]
     else:
         assert response.status_code == 200, response.text
         assert response.json()["id"] == "resp_peer_next_1"
@@ -330,6 +336,9 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
 ) -> None:
     caplog.set_level(logging.INFO)
     should_move = case in {"move", "tier-plan-move"}
+    # Policy excludes this owner and it is paused, so it cannot serve the turn
+    # either way. The complete resend continues on an account policy allows.
+    retires_owner = case in {"revoked-owner", "pin", "recorded-model-denial", "recorded-tier-denial"}
     model_only_plus_peer = None
     if case == "tier-plan-move":
         model_only_plus_peer = await _import_account(async_client, "synthetic-c", "c@example.invalid")
@@ -386,7 +395,7 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
     response = await async_client.post("/v1/responses", headers=scenario.headers, json=body)
     admission = "smart_previous_response" if case == "anchored" else "smart_session"
     assert f"stage=admission reason={admission}" in caplog.text
-    if case not in {"anchored", "delta"}:
+    if case not in {"anchored", "delta", "pending-tools"}:
         assert "outcome=client_unanchored_full_resend" in caplog.text
     assert "request_stage=follow_up" in caplog.text
     if should_move or case in {"empty-scope", "anchored", "delta", "pending-tools"}:
@@ -418,16 +427,23 @@ async def test_smart_session_full_resend_after_inactive_owner_catalog_refresh(
         assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
         assert [account for account, _ in scenario.opened] == [scenario.owner]
     else:
-        assert response.status_code == 503, response.text
-        assert response.json()["error"]["code"] == "continuity_owner_policy_conflict"
-        assert [account for account, _ in scenario.opened] == [scenario.owner]
+        assert retires_owner
+        assert response.status_code == 200, response.text
+        assert [account for account, _ in scenario.opened] == [scenario.owner, scenario.peer]
+        (sent_text,) = scenario.opened[-1][1].sent_text
+        sent = json.loads(sent_text)
+        assert "previous_response_id" not in sent
+        assert sent["input"] == history
+        assert "event=owner_retired_on_request" in caplog.text
     async with SessionLocal() as session:
         original = await session.scalar(
             select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.latest_response_id == old_id)
         )
         # A healthy owner may advance the original lane, but a refusal or fork
         # must leave its previous response owned by A.
-        if case != "stay":
+        if retires_owner:
+            assert original is None or original.account_id != scenario.owner or original.continuity_abandonment_scope
+        elif case != "stay":
             assert original is not None and original.account_id == scenario.owner
             assert original.continuity_abandonment_scope is None
 

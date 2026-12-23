@@ -22,8 +22,8 @@ from app.modules.api_keys.service import (
     ApiKeyInvalidError,
     ApiKeyRateLimitExceededError,
     ApiKeyRequestUsageBudget,
-    ApiKeyUpdateData,
     ApiKeysService,
+    ApiKeyUpdateData,
     LimitRuleInput,
 )
 
@@ -125,15 +125,9 @@ async def test_two_limit_rules_use_one_write_each_and_one_key_read(tmp_path: Pat
         # One current-row read validates existence, is_active, and expires_at.
         # The cached admission key must not replace that read.
         assert sum(1 for statement in reserve_statements if _mentions_api_keys_table(statement)) == 1
+        assert sum(1 for statement in reserve_statements if "update api_key_limits" in statement.lower()) == 1
         assert (
-            sum(1 for statement in reserve_statements if "update api_key_limits" in statement.lower()) == 1
-        )
-        assert (
-            sum(
-                1
-                for statement in reserve_statements
-                if "into api_key_usage_reservation_items" in statement.lower()
-            )
+            sum(1 for statement in reserve_statements if "into api_key_usage_reservation_items" in statement.lower())
             == 1
         )
 
@@ -147,9 +141,7 @@ async def test_two_limit_rules_use_one_write_each_and_one_key_read(tmp_path: Pat
                     output_tokens=50,
                 )
         item_statements = [
-            statement
-            for statement in settle_statements
-            if "api_key_usage_reservation_items" in statement.lower()
+            statement for statement in settle_statements if "api_key_usage_reservation_items" in statement.lower()
         ]
         assert len(item_statements) == 1
         assert item_statements[0].lstrip().lower().startswith("insert")

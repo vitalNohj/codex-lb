@@ -31,6 +31,7 @@ from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService
 from app.modules.omniroute_sidecar.service import OmniRouteSidecarService
 from app.modules.proxy.omniroute_sidecar_dispatch import omniroute_sidecar_config_from_settings
 from app.modules.settings.repository import SettingsRepository
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -597,6 +598,7 @@ async def test_omniroute_account_is_absent_from_accounts_and_dashboard(
     stored_omniroute_configuration,
 ):
     accounts = await async_client.get("/api/accounts")
+    await prepare_read_snapshot("/api/dashboard/overview")
     overview = await async_client.get("/api/dashboard/overview")
 
     assert accounts.status_code == 200

@@ -144,7 +144,7 @@ async def test_live_codex_ceiling_beats_cliproxy_272k_and_local_can_correct_each
     assert record.context_window == 800000
     assert record.max_output_tokens == 64000
     assert record.thinking_levels == ("low", "max")
-    assert record.price == ModelPrice(2, 19, 0.2)
+    assert record.price == ModelPrice(2, 19, 0.2, cache_write_fallback_multiplier=1.0)
     assert record.provenance["price.input_per_1m"] == "external:pricing"
     assert record.provenance["price.output_per_1m"] == "local"
     assert catalog.resolve_model(key, overrides={key: 900000}).context_window == 872000
@@ -159,7 +159,7 @@ def test_migrated_fallback_prices_do_not_pin_external_updates(monkeypatch):
     assert catalog.resolve_model(model).provenance["price.input_per_1m"] == "local:fallback"
     updated = ModelPrice(3, 11, 0.3)
     pricing_catalog.install_prices({model: updated})
-    assert catalog.resolve_model(model).price == updated
+    assert catalog.resolve_model(model).price == replace(updated, cache_write_fallback_multiplier=1.0)
     assert catalog.resolve_model(model).provenance["price.input_per_1m"] == "external:pricing"
 
 

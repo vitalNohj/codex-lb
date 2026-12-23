@@ -59,6 +59,7 @@ from app.modules.accounts.usage_time_rollup import (
 from app.modules.claude_sidecar.quota import SidecarAuthQuota, SidecarQuotaSnapshot, snapshot_to_json
 from app.modules.request_logs.cost_backfill import backfill_missing_costs
 from app.modules.settings.repository import SettingsRepository
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -476,10 +477,9 @@ async def test_reports_api_lists_each_sidecar_sign_in(async_client, db_setup):
     await run_hourly_fold_pass()
     await run_daily_fold_pass()
 
-    response = await async_client.get(
-        "/api/reports",
-        params={"start_date": (day - timedelta(days=1)).date().isoformat(), "end_date": now.date().isoformat()},
-    )
+    params = {"start_date": (day - timedelta(days=1)).date().isoformat(), "end_date": now.date().isoformat()}
+    await prepare_read_snapshot("/api/reports", params=params)
+    response = await async_client.get("/api/reports", params=params)
     assert response.status_code == 200
     payload = response.json()
     by_account = {row["usageAccount"]: row for row in payload["byAccount"]}

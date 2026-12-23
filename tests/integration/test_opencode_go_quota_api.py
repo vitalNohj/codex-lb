@@ -24,6 +24,7 @@ from app.core.config.settings_cache import get_settings_cache
 from app.db.models import DashboardUser
 from app.db.session import SessionLocal
 from app.modules.opencode_go.service import reset_opencode_go_quota_cache
+from tests.integration.route_inventory import iter_routes
 
 pytestmark = pytest.mark.integration
 
@@ -44,7 +45,7 @@ def _quota_route_registered() -> bool:
     """
     from app.main import create_app
 
-    return any(getattr(route, "path", None) == QUOTA_URL for route in create_app().routes)
+    return any(route.path == QUOTA_URL for route in iter_routes(create_app()))
 
 
 requires_registration = pytest.mark.skipif(

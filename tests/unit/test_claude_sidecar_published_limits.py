@@ -22,6 +22,7 @@ from app.core.clients.claude_sidecar import (
     PublishedModelLimits,
     SidecarPrefix,
 )
+from app.core.clients.codex_version_snapshot import CODEX_VERSION
 
 pytestmark = pytest.mark.unit
 
@@ -114,7 +115,7 @@ async def test_catalog_limits_are_keyed_by_the_listed_id(monkeypatch) -> None:
     limits = await ClaudeSidecarClient(_config()).list_published_model_limits()
 
     url, headers = session.calls[-1]
-    assert url == "http://127.0.0.1:8317/v1/models?client_version=0.163.0"
+    assert url == f"http://127.0.0.1:8317/v1/models?client_version={CODEX_VERSION}"
     assert headers["Authorization"] == "Bearer sidecar-key"
     assert "/v0/management" not in url
     # Bare and per-login ``lb<hash>/`` ids are separate catalog rows.
