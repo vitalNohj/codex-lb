@@ -36,18 +36,25 @@ function patchPause<T extends CachedSummary>(data: T, edit: PauseEdit, remember?
 
 type PausePatch = {
   apply: <T extends CachedSummary>(key: QueryKey, data: T) => T;
-  finish: (rollback?: boolean) => void;
+  finish: (rollback: boolean) => Promise<void>;
 };
 
+function cancelAccountSummaryReads(client: QueryClient) {
+  return Promise.all(SUMMARY_KEYS.map((queryKey) => client.cancelQueries({ queryKey })));
+}
+
 export async function optimisticallySetAccountPause(client: QueryClient, edit: PauseEdit): Promise<PausePatch> {
-  await Promise.all(SUMMARY_KEYS.map((queryKey) => client.cancelQueries({ queryKey })));
+  await cancelAccountSummaryReads(client);
   const previousByQuery = new Map<string, { key: QueryKey; edit: PauseEdit }>();
   let finished = false;
   const patch: PausePatch = {
     apply: (key, data) => finished ? data : patchPause(data, edit, (previous) => {
       previousByQuery.set(JSON.stringify(key), { key, edit: previous });
     }),
-    finish: (rollback = false) => {
+    finish: async (rollback) => {
+      // A new timeframe can start an empty-cache read during the write.
+      // Invalidation alone would reuse it, even if it read before the write.
+      await cancelAccountSummaryReads(client);
       finished = true;
       if (rollback) {
         // Restore only this mutation's field. Another account can have changed

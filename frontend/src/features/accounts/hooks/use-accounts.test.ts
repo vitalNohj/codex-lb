@@ -10,6 +10,8 @@ import {
   useAccountMutations,
   useAccountUsageResetCredits,
 } from "@/features/accounts/hooks/use-accounts";
+import { useDashboard } from "@/features/dashboard/hooks/use-dashboard";
+import type { OverviewTimeframe } from "@/features/dashboard/schemas";
 import { createAccountSummary, createDashboardOverview } from "@/test/mocks/factories";
 import { server } from "@/test/mocks/server";
 
@@ -74,6 +76,56 @@ describe("native account pause state", () => {
     await waitFor(() => expectStatus(before));
     await waitFor(() => expect(result.current.pendingPauseIds).toEqual([]));
     expect(errorToast).toHaveBeenCalledWith("Update failed");
+  });
+
+  it("replaces an uncached timeframe read started before Resume completed", async () => {
+    const client = createTestQueryClient();
+    const account = createAccountSummary({ accountId: "target", status: "paused" });
+    const overview = createDashboardOverview({ accounts: [account] });
+    client.setQueryData(["dashboard", "overview", "7d"], overview);
+    let finishWrite!: () => void;
+    const pendingWrite = new Promise<void>((resolve) => { finishWrite = resolve; });
+    let finishFirstRead!: () => void;
+    const pendingFirstRead = new Promise<void>((resolve) => { finishFirstRead = resolve; });
+    let reads = 0;
+    let status = "paused";
+    server.use(
+      http.post("*/api/accounts/target/reactivate", async () => {
+        await pendingWrite;
+        status = "active";
+        return HttpResponse.json({ status: "active" });
+      }),
+      http.get("*/api/dashboard/overview", async ({ request }) => {
+        const result = { ...overview, accounts: [{ ...account, status }] };
+        if (new URL(request.url).searchParams.get("timeframe") === "1d" && ++reads === 1) {
+          await pendingFirstRead;
+        }
+        return HttpResponse.json(result);
+      }),
+    );
+    const { result, rerender } = renderHook(({ timeframe }: { timeframe: OverviewTimeframe }) => ({
+      overview: useDashboard(timeframe),
+      ...useAccountMutations(),
+    }), { initialProps: { timeframe: "7d" }, wrapper: createWrapper(client) });
+
+    try {
+      act(() => { result.current.resumeMutation.mutate("target"); });
+      await waitFor(() => expect(result.current.overview.data?.accounts[0].status).toBe("active"));
+      rerender({ timeframe: "1d" });
+      await waitFor(() => expect(reads).toBe(1));
+      expect(client.getQueryData(["dashboard", "overview", "1d"])).toBeUndefined();
+      finishWrite();
+      await waitFor(() => expect(result.current.resumeMutation.isSuccess).toBe(true));
+      finishFirstRead();
+      await waitFor(() => {
+        expect(result.current.overview.isPlaceholderData).toBe(false);
+        expect(result.current.overview.data?.accounts[0].status).toBe("active");
+        expect(reads).toBe(2);
+      });
+    } finally {
+      finishWrite();
+      finishFirstRead();
+    }
   });
 });
 

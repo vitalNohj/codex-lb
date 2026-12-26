@@ -125,7 +125,14 @@ class SnapshotReader:
                 if account.get("synthetic") or not isinstance(account_id, str):
                     continue
                 status = statuses.get(account_id)
-                if status is not None and (status == AccountStatus.PAUSED or account["status"] == AccountStatus.PAUSED):
+                if status is None:
+                    continue
+                prepared_status = account["status"]
+                if (
+                    status == AccountStatus.PAUSED
+                    or prepared_status == AccountStatus.PAUSED
+                    or (prepared_status == AccountStatus.DEACTIVATED and status == AccountStatus.ACTIVE)
+                ):
                     account["status"] = status.value
 
         auths = [

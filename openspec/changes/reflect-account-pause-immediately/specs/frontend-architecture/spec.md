@@ -2,7 +2,7 @@
 
 ### Requirement: Immediate account Pause and Resume feedback
 
-The Dashboard and Accounts views SHALL update the selected account or CLIProxyAPI sign-in's cached pause state as soon as the operator clicks Pause or Resume. The control SHALL disable only that account's Pause or Resume action while its request is pending, including in another view of the same account. On failure the browser SHALL restore that account's prior state and show an error. It SHALL revalidate the affected cache after the write settles.
+The Dashboard and Accounts views SHALL update the selected account or CLIProxyAPI sign-in's cached pause state as soon as the operator clicks Pause or Resume. The control SHALL disable only that account's Pause or Resume action while its request is pending, including in another view of the same account. On failure the browser SHALL restore that account's prior state and show an error. It SHALL cancel in-flight account-summary reads again after the write settles before revalidating the affected cache. A read started before settlement SHALL NOT become the revalidated result.
 
 #### Scenario: One click changes the action
 

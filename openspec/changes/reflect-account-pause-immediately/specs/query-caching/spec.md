@@ -2,7 +2,7 @@
 
 ### Requirement: Current pause state in the prepared dashboard overview
 
-The dashboard overview SHALL use the current account row for a normal account's pause state and the stored CLIProxyAPI quota state for a sign-in's pause state. The reader SHALL update only pause-related fields on prepared rows, including the current status when an account is no longer paused. It SHALL use at most one accounts query and one settings read for the overlay, without contacting a provider or recalculating analytical data.
+The dashboard overview SHALL use the current account row for a normal account's pause state and the stored CLIProxyAPI quota state for a sign-in's pause state. The reader SHALL update only pause-related fields on prepared rows, including the current status when an account is no longer paused or when Resume reactivates a deactivated account. It SHALL use at most one accounts query and one settings read for the overlay, without contacting a provider or recalculating analytical data.
 
 #### Scenario: The prepared overview predates an account pause or resume
 

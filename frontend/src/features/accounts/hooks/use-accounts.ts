@@ -106,12 +106,11 @@ export function useAccountMutations() {
     onSuccess: () => {
       toast.success(t("accounts.toasts.paused"));
     },
-    onError: (error: Error, _accountId, patch) => {
-      patch?.finish(true);
+    onError: (error: Error) => {
       toast.error(error.message || t("accounts.toasts.pauseFailed"));
     },
-    onSettled: (_data, _error, _accountId, patch) => {
-      patch?.finish();
+    onSettled: async (_data, error, _accountId, patch) => {
+      await patch?.finish(error !== null);
       void invalidateAccountRelatedQueries(queryClient);
     },
   });
@@ -123,12 +122,11 @@ export function useAccountMutations() {
     onSuccess: () => {
       toast.success(t("accounts.toasts.resumed"));
     },
-    onError: (error: Error, _accountId, patch) => {
-      patch?.finish(true);
+    onError: (error: Error) => {
       toast.error(error.message || t("accounts.toasts.resumeFailed"));
     },
-    onSettled: (_data, _error, _accountId, patch) => {
-      patch?.finish();
+    onSettled: async (_data, error, _accountId, patch) => {
+      await patch?.finish(error !== null);
       void invalidateAccountRelatedQueries(queryClient);
     },
   });

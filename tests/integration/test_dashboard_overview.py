@@ -83,7 +83,11 @@ def test_weekly_credit_pace_timing_treats_naive_reset_as_utc():
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("before", "action", "after"),
-    [(AccountStatus.ACTIVE, "pause", "paused"), (AccountStatus.PAUSED, "reactivate", "active")],
+    [
+        (AccountStatus.ACTIVE, "pause", "paused"),
+        (AccountStatus.PAUSED, "reactivate", "active"),
+        (AccountStatus.DEACTIVATED, "reactivate", "active"),
+    ],
 )
 async def test_dashboard_overview_uses_current_account_pause_state(async_client, db_setup, before, action, after):
     async with SessionLocal() as session:

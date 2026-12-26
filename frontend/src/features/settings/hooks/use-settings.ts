@@ -484,12 +484,11 @@ export function useClaudeSidecarAccountPause() {
       return response;
     },
     onMutate: ({ name, paused }) => optimisticallySetAccountPause(queryClient, { kind: "claude", name, paused }),
-    onError: (error: Error, _variables, patch) => {
-      patch?.finish(true);
+    onError: (error: Error) => {
       toast.error(error.message || "Failed to update CLIProxyAPI account pause state");
     },
-    onSettled: (_data, _error, _variables, patch) => {
-      patch?.finish();
+    onSettled: async (_data, error, _variables, patch) => {
+      await patch?.finish(error !== null);
       void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "routing"] });
       void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "quota"] });
       void queryClient.invalidateQueries({ queryKey: ["accounts", "list"] });
