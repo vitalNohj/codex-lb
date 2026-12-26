@@ -1,3 +1,4 @@
+import { DASHBOARD_OVERVIEW_QUERY_KEY, preservePendingAccountPauses } from "@/features/accounts/pause-cache";
 import { isSnapshotWarming } from "@/schemas/read-snapshot";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
@@ -14,8 +15,11 @@ import { getBrowserReportsTimeZone } from "@/features/reports/date";
 
 export function useDashboard(timeframe: OverviewTimeframe = DEFAULT_OVERVIEW_TIMEFRAME) {
   return useQuery({
-    queryKey: ["dashboard", "overview", timeframe],
-    queryFn: () => getDashboardOverview({ timeframe }),
+    queryKey: [...DASHBOARD_OVERVIEW_QUERY_KEY, timeframe],
+    queryFn: async ({ client, queryKey, signal }) => {
+      const data = await getDashboardOverview({ timeframe });
+      return signal.aborted ? data : preservePendingAccountPauses(client, queryKey, data);
+    },
     // No timed refresh: the page polls only until its first snapshot is ready.
     refetchInterval: (query) => isSnapshotWarming(query.state.error) ? 2_000 : false,
     refetchIntervalInBackground: false,

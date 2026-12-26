@@ -34,6 +34,7 @@ export type AccountDetailProps = {
   showAccountId?: boolean;
   busy: boolean;
   readOnly?: boolean;
+  pausePending?: boolean;
   onPause: (accountId: string) => void;
   onResume: (accountId: string) => void;
   onProbe: (accountId: string) => void;
@@ -64,6 +65,7 @@ export function AccountDetail({
   showAccountId = false,
   busy,
   readOnly = false,
+  pausePending = false,
   onPause,
   onResume,
   onProbe,
@@ -106,7 +108,7 @@ export function AccountDetail({
   }
 
   if (account.synthetic) {
-    return <SyntheticAccountDetail account={account} busy={busy} />;
+    return <SyntheticAccountDetail account={account} busy={busy} readOnly={readOnly} />;
   }
 
   const aliasLabel = account.alias?.trim() ?? "";
@@ -190,6 +192,7 @@ export function AccountDetail({
         account={account}
         busy={busy}
         readOnly={readOnly}
+        pausePending={pausePending}
         onPause={onPause}
         onResume={onResume}
         onProbe={onProbe}

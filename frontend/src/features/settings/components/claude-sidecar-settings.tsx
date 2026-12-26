@@ -141,11 +141,11 @@ export function ClaudeSidecarSettings({ settings, busy, onSave, bare = false }: 
                       : null
                 }
                 accounts={routingQuery.data?.accounts ?? []}
+                pendingPausedFor={pausedMutation.pendingPausedFor}
                 busy={
                   busy ||
                   strategyMutation.isPending ||
                   priorityMutation.isPending ||
-                  pausedMutation.isPending ||
                   excludedModelsMutation.isPending ||
                   sessionAffinityMutation.isPending
                 }

@@ -179,7 +179,7 @@ export function DashboardPage() {
     enabled: !fullscreenAccounts && dashboardView === "request-logs",
     allowApiKeyFilters: canReadApiKeys,
   });
-  const { pauseMutation, resumeMutation, limitWarmupMutation } = useAccountMutations();
+  const { pauseMutation, resumeMutation, pendingPauseIds, limitWarmupMutation } = useAccountMutations();
   type ResetCreditDialogTarget = { accountId: string; availableResetCredits: number };
   const resetCreditDialog = useDialogState<ResetCreditDialogTarget>();
 
@@ -252,11 +252,9 @@ export function DashboardPage() {
           navigate(`/accounts?selected=${account.accountId}`);
           break;
         case "pause":
-          void pauseMutation.mutateAsync(account.accountId);
-          break;
         case "resume":
-          if (canWriteAccounts) {
-            void resumeMutation.mutateAsync(account.accountId);
+          if (canWriteAccounts && !pendingPauseIds.includes(account.accountId)) {
+            (action === "pause" ? pauseMutation : resumeMutation).mutate(account.accountId);
           }
           break;
         case "reauth":
@@ -278,7 +276,7 @@ export function DashboardPage() {
           break;
       }
     },
-    [canWriteAccounts, limitWarmupMutation, navigate, pauseMutation, resetCreditDialog, resumeMutation],
+    [canWriteAccounts, limitWarmupMutation, navigate, pauseMutation, pendingPauseIds, resetCreditDialog, resumeMutation],
   );
 
   const handleConversationClick = useCallback(
@@ -542,6 +540,7 @@ export function DashboardPage() {
         expanded={fullscreenAccounts}
         accounts={visibleAccounts}
         readOnly={!canWriteAccounts}
+        pendingPauseIds={pendingPauseIds}
         sort={accountListSort}
         onSortChange={setAccountListSort}
         onAction={handleAccountAction}
@@ -551,6 +550,7 @@ export function DashboardPage() {
         accounts={visibleAccounts}
         expanded={fullscreenAccounts}
         readOnly={!canWriteAccounts}
+        pendingPauseIds={pendingPauseIds}
         fluidColumns={splitViewEnabled && !fullscreenAccounts}
         onAction={handleAccountAction}
       />

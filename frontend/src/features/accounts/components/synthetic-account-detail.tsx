@@ -39,7 +39,7 @@ function testProviderFor(provider: string | null | undefined): SidecarConnection
   return "claude";
 }
 
-export function SyntheticAccountDetail({ account, busy }: { account: AccountSummary; busy: boolean }) {
+export function SyntheticAccountDetail({ account, busy, readOnly = false }: { account: AccountSummary; busy: boolean; readOnly?: boolean }) {
   const isOpenRouter = account.provider === "openrouter";
   const isOrcaRouter = account.provider === "orcarouter";
   const isOmniRoute = account.provider === "omniroute";
@@ -226,7 +226,7 @@ export function SyntheticAccountDetail({ account, busy }: { account: AccountSumm
                       size="sm"
                       variant="ghost"
                       className={`h-7 gap-1 text-xs ${auth.paused ? "text-emerald-600 hover:text-emerald-700" : "text-amber-600 hover:text-amber-700"}`}
-                      disabled={busy || pauseMutation.isPending}
+                      disabled={busy || readOnly || pauseMutation.pendingPausedFor(auth.name) !== undefined}
                       aria-label={`${auth.paused ? "Resume" : "Pause"} ${auth.email ?? auth.name}`}
                       onClick={() => pauseMutation.mutate({ name: auth.name, paused: !auth.paused })}
                     >

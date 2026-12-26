@@ -1254,6 +1254,7 @@ type RoutingProps = {
   strategy?: ClaudeSidecarRoutingStrategy | null;
   sessionAffinity?: boolean | null;
   accounts: ClaudeSidecarRoutingAccount[];
+  pendingPausedFor?: (name: string) => boolean | undefined;
   busy: boolean;
   isLoading?: boolean;
   message?: string | null;
@@ -1314,10 +1315,39 @@ function PriorityInput({ account, disabled, onCommit }: PriorityInputProps) {
   );
 }
 
+function RoutingPauseButton({
+  account,
+  pendingPaused,
+  disabled,
+  onPausedChange,
+}: {
+  account: ClaudeSidecarRoutingAccount;
+  pendingPaused?: boolean;
+  disabled: boolean;
+  onPausedChange: RoutingProps["onPausedChange"];
+}) {
+  const paused = pendingPaused ?? account.paused;
+  return (
+    <Button
+      type="button"
+      size="sm"
+      variant="ghost"
+      className={`h-8 gap-1 text-xs ${paused ? "text-emerald-600 hover:text-emerald-700" : "text-amber-600 hover:text-amber-700"}`}
+      disabled={disabled || pendingPaused !== undefined}
+      aria-label={`${paused ? "Resume" : "Pause"} ${account.email || account.name}`}
+      onClick={() => onPausedChange(account.name, !paused)}
+    >
+      {paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+      {paused ? "Resume" : "Pause"}
+    </Button>
+  );
+}
+
 function Routing({
   strategy,
   sessionAffinity = null,
   accounts,
+  pendingPausedFor,
   busy,
   isLoading = false,
   message,
@@ -1373,7 +1403,7 @@ function Routing({
               </p>
               <p className="truncate font-mono text-xs text-muted-foreground">
                 {account.name}
-                {account.paused ? " | paused" : ""}
+                {(pendingPausedFor?.(account.name) ?? account.paused) ? " | paused" : ""}
               </p>
             </div>
             <div className="flex items-center gap-1.5">
@@ -1382,18 +1412,12 @@ function Routing({
                 disabled={busy || isLoading}
                 onCommit={(priority) => onPriorityChange(account.name, priority)}
               />
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className={`h-8 gap-1 text-xs ${account.paused ? "text-emerald-600 hover:text-emerald-700" : "text-amber-600 hover:text-amber-700"}`}
+              <RoutingPauseButton
+                account={account}
+                pendingPaused={pendingPausedFor?.(account.name)}
                 disabled={busy || isLoading}
-                aria-label={`${account.paused ? "Resume" : "Pause"} ${account.email || account.name}`}
-                onClick={() => onPausedChange(account.name, !account.paused)}
-              >
-                {account.paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
-                {account.paused ? "Resume" : "Pause"}
-              </Button>
+                onPausedChange={onPausedChange}
+              />
             </div>
             </div>
             <ExcludedModelsEditor

@@ -264,8 +264,9 @@ describe("DashboardPage", () => {
     const logsQueryOverrides: RequestLogsQueryOverrides = isOverview ? {} : ((overviewOrLogs ?? {}) as RequestLogsQueryOverrides);
 
     useAccountMutationsMock.mockReturnValue({
-      pauseMutation: { mutateAsync: vi.fn() },
-      resumeMutation: { mutateAsync: vi.fn() },
+      pauseMutation: { mutate: vi.fn() },
+      resumeMutation: { mutate: vi.fn() },
+      pendingPauseIds: [],
       limitWarmupMutation: { mutateAsync: vi.fn() },
     } as unknown as ReturnType<typeof useAccountMutations>);
     useDashboardMock.mockReturnValue({

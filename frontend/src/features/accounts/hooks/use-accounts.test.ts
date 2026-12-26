@@ -1,13 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { createElement, type PropsWithChildren } from "react";
+import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   useAccounts,
+  useAccountMutations,
   useAccountUsageResetCredits,
 } from "@/features/accounts/hooks/use-accounts";
+import { createAccountSummary, createDashboardOverview } from "@/test/mocks/factories";
 import { server } from "@/test/mocks/server";
 
 function createTestQueryClient(): QueryClient {
@@ -26,6 +29,53 @@ function createWrapper(queryClient: QueryClient) {
     return createElement(QueryClientProvider, { client: queryClient }, children);
   };
 }
+
+describe("native account pause state", () => {
+  it.each([
+    ["pause", "rate_limited", "paused"],
+    ["reactivate", "paused", "active"],
+  ])("updates every cached view and rolls back a failed %s", async (operation, before, after) => {
+    const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const errorToast = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const account = createAccountSummary({ accountId: "target", status: before });
+    const sibling = createAccountSummary({ accountId: "sibling", status: "active" });
+    const keys = [
+      ["accounts", "list"],
+      ["dashboard", "overview", "1d"],
+      ["dashboard", "overview", "7d"],
+    ];
+    client.setQueryData(keys[0], { accounts: [account, sibling] });
+    for (const key of keys.slice(1)) {
+      client.setQueryData(key, createDashboardOverview({ accounts: [account, sibling] }));
+    }
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    server.use(http.post(`*/api/accounts/target/${operation}`, async () => {
+      await pending;
+      return HttpResponse.json({ error: { code: "test_failure", message: "Update failed" } }, { status: 409 });
+    }));
+    const { result } = renderHook(() => useAccountMutations(), { wrapper: createWrapper(client) });
+    const expectStatus = (status: string) => {
+      for (const key of keys) {
+        expect(client.getQueryData(key)).toMatchObject({ accounts: [{ ...account, status }, sibling] });
+      }
+    };
+
+    try {
+      act(() => {
+        const mutation = operation === "pause" ? result.current.pauseMutation : result.current.resumeMutation;
+        mutation.mutate("target");
+      });
+      await waitFor(() => expectStatus(after));
+      expect(result.current.pendingPauseIds).toEqual(["target"]);
+    } finally {
+      finish();
+    }
+    await waitFor(() => expectStatus(before));
+    await waitFor(() => expect(result.current.pendingPauseIds).toEqual([]));
+    expect(errorToast).toHaveBeenCalledWith("Update failed");
+  });
+});
 
 describe("useAccounts", () => {
   it("loads accounts and invalidates related queries after mutations", async () => {

@@ -319,6 +319,11 @@ class SettingsRepository:
         await self._session.refresh(row)
         return row
 
+    async def read_claude_sidecar_quota_state(self) -> str | None:
+        return await self._session.scalar(
+            select(DashboardSettings.claude_sidecar_quota_state_json).where(DashboardSettings.id == _SETTINGS_ID)
+        )
+
     async def get_fresh(self) -> DashboardSettings:
         """Return settings reloaded from a new read snapshot.
 

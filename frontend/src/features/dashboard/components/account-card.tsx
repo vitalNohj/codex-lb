@@ -44,6 +44,7 @@ export type AccountCardProps = {
   account: AccountSummary;
   showAccountId?: boolean;
   readOnly?: boolean;
+  pausePending?: boolean;
   onAction?: (account: AccountSummary, action: AccountAction) => void;
 };
 
@@ -51,14 +52,14 @@ function formatWarmupWindow(window: string): string {
   return window === "primary" || window === "primary_idle" ? "5h" : "weekly";
 }
 
-export function AccountCard({ account, showAccountId = false, readOnly = false, onAction }: AccountCardProps) {
-  if (account.synthetic) {
-    return <SyntheticAccountCard account={account} onAction={onAction} />;
+export function AccountCard(props: AccountCardProps) {
+  if (props.account.synthetic) {
+    return <SyntheticAccountCard account={props.account} readOnly={props.readOnly} onAction={props.onAction} />;
   }
-  return <NativeAccountCard account={account} showAccountId={showAccountId} readOnly={readOnly} onAction={onAction} />;
+  return <NativeAccountCard {...props} />;
 }
 
-function NativeAccountCard({ account, showAccountId = false, readOnly = false, onAction }: AccountCardProps) {
+function NativeAccountCard({ account, showAccountId = false, readOnly = false, pausePending = false, onAction }: AccountCardProps) {
   const { t } = useTranslation();
   const blurred = usePrivacyStore((s) => s.blurred);
   const dateDisplayFormat = useDateDisplayFormatStore((s) => s.dateDisplayFormat);
@@ -238,7 +239,7 @@ function NativeAccountCard({ account, showAccountId = false, readOnly = false, o
             size="sm"
             variant="ghost"
             className="h-7 gap-1.5 rounded-lg text-xs text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
-            disabled={readOnly}
+            disabled={readOnly || pausePending}
             onClick={() => onAction?.(account, "resume")}
           >
             <Play className="h-3 w-3" />
@@ -250,6 +251,7 @@ function NativeAccountCard({ account, showAccountId = false, readOnly = false, o
             size="sm"
             variant="ghost"
             className="h-7 gap-1.5 rounded-lg text-xs text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300"
+            disabled={readOnly || pausePending}
             onClick={() => onAction?.(account, "pause")}
           >
             <Pause className="h-3 w-3" />
@@ -329,7 +331,7 @@ function CliproxyAuthQuotaBars({
   );
 }
 
-function ClaudeAuthPauseButton({ auth, title }: { auth: SidecarAuthAccount; title: string }) {
+function ClaudeAuthPauseButton({ auth, title, readOnly }: { auth: SidecarAuthAccount; title: string; readOnly: boolean }) {
   const pauseMutation = useClaudeSidecarAccountPause();
   return (
     <Button
@@ -342,7 +344,7 @@ function ClaudeAuthPauseButton({ auth, title }: { auth: SidecarAuthAccount; titl
           ? "text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
           : "text-amber-600 hover:bg-amber-500/10 hover:text-amber-700 dark:text-amber-400 dark:hover:text-amber-300",
       )}
-      disabled={pauseMutation.isPending}
+      disabled={readOnly || pauseMutation.pendingPausedFor(auth.name) !== undefined}
       aria-label={`${auth.paused ? "Resume" : "Pause"} ${title}`}
       onClick={() => pauseMutation.mutate({ name: auth.name, paused: !auth.paused })}
     >
@@ -357,12 +359,14 @@ export function ClaudeAuthCard({
   auth,
   onAction,
   variant = "claude",
+  readOnly = false,
 }: {
   account: AccountSummary;
   auth: SidecarAuthAccount;
   onAction?: (account: AccountSummary, action: AccountAction) => void;
   /** xAI logins share this card and omit Claude pause and 5h/weekly quota. */
   variant?: "claude" | "xai";
+  readOnly?: boolean;
 }) {
   const blurred = usePrivacyStore((s) => s.blurred);
   const title = auth.email ?? auth.name;
@@ -431,7 +435,7 @@ export function ClaudeAuthCard({
           </Button>
           {variant === "claude" ? (
             <>
-              <ClaudeAuthPauseButton auth={auth} title={title} />
+              <ClaudeAuthPauseButton auth={auth} title={title} readOnly={readOnly} />
               {/* Read-only info, so a rule keeps it apart from the buttons. */}
               <ExcludedModelsRail excludedModels={auth.excludedModels} className="ml-1 border-l pl-2.5" />
             </>
@@ -473,11 +477,9 @@ function CliproxyProviderAuths({ account }: { account: AccountSummary }) {
 
 function SyntheticAccountCard({
   account,
+  readOnly = false,
   onAction,
-}: {
-  account: AccountSummary;
-  onAction?: (account: AccountSummary, action: AccountAction) => void;
-}) {
+}: Pick<AccountCardProps, "account" | "readOnly" | "onAction">) {
   const blurred = usePrivacyStore((s) => s.blurred);
   const pauseMutation = useClaudeSidecarAccountPause();
   const isOpenRouter = account.provider === "openrouter";
@@ -566,7 +568,7 @@ function SyntheticAccountCard({
                             ? "text-emerald-600 hover:text-emerald-700"
                             : "text-amber-600 hover:text-amber-700",
                         )}
-                        disabled={pauseMutation.isPending}
+                        disabled={readOnly || pauseMutation.pendingPausedFor(auth.name) !== undefined}
                         aria-label={`${auth.paused ? "Resume" : "Pause"} ${authLabel}`}
                         onClick={() => pauseMutation.mutate({ name: auth.name, paused: !auth.paused })}
                       >
