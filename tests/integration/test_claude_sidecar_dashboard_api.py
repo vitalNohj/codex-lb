@@ -864,7 +864,8 @@ async def test_put_routing_paused_round_trips(async_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_put_routing_paused_patches_stored_snapshot(async_client, monkeypatch):
+@pytest.mark.parametrize("paused", [True, False], ids=["pause", "resume"])
+async def test_put_routing_paused_updates_prepared_overview(async_client, monkeypatch, paused):
     monkeypatch.setattr("app.modules.claude_sidecar.service.ClaudeSidecarClient", _FakeSidecarClient)
     _reset_fake_sidecar_client()
     response = await async_client.put(
@@ -887,9 +888,10 @@ async def test_put_routing_paused_patches_stored_snapshot(async_client, monkeypa
                 name="claude-a@example.com.json",
                 auth_index="0",
                 email="a@example.com",
+                provider="claude",
                 status="active",
                 status_message=None,
-                disabled=False,
+                disabled=not paused,
                 unavailable=False,
                 quota_exceeded=False,
                 next_recover_at=None,
@@ -907,18 +909,31 @@ async def test_put_routing_paused_patches_stored_snapshot(async_client, monkeypa
             claude_sidecar_quota_checked_at=checked_at.replace(tzinfo=None),
         )
 
+    await prepare_read_snapshot("/api/dashboard/overview")
+    prepared = (await async_client.get("/api/dashboard/overview")).json()
+    before = prepared["accounts"][0]["sidecarAuths"][0]
+    assert before["paused"] is not paused
+
     response = await async_client.put(
         "/api/claude-sidecar/routing/paused",
-        json={"name": "claude-a@example.com.json", "paused": True},
+        json={"name": "claude-a@example.com.json", "paused": paused},
     )
     assert response.status_code == 200
+    assert response.json()["status"] == "healthy"
 
-    # Dashboard reads `paused` from the stored snapshot; it must reflect the
-    # change immediately without waiting for the next quota poll.
-    response = await async_client.get("/api/claude-sidecar/quota")
+    quota = await async_client.get("/api/claude-sidecar/quota")
+    assert quota.status_code == 200
+    assert quota.json()["accounts"][0]["paused"] is paused
+    accounts = await async_client.get("/api/accounts")
+    live_auth = accounts.json()["accounts"][0]["sidecarAuths"][0]
+    assert live_auth["paused"] is paused
+
+    response = await async_client.get("/api/dashboard/overview")
     assert response.status_code == 200
-    accounts = {acct["name"]: acct for acct in response.json()["accounts"]}
-    assert accounts["claude-a@example.com.json"]["paused"] is True
+    updated = response.json()
+    assert updated.pop("snapshot")["generation"] == prepared.pop("snapshot")["generation"]
+    before.update(paused=paused, status=live_auth["status"])
+    assert updated == prepared
 
 
 @pytest.mark.asyncio

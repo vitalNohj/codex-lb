@@ -32,6 +32,7 @@ export type AccountActionsProps = {
   account: AccountSummary;
   busy: boolean;
   readOnly?: boolean;
+  pausePending?: boolean;
   onPause: (accountId: string) => void;
   onResume: (accountId: string) => void;
   onProbe: (accountId: string) => void;
@@ -52,6 +53,7 @@ export function AccountActions({
   account,
   busy,
   readOnly = false,
+  pausePending = false,
   onPause,
   onResume,
   onProbe,
@@ -168,7 +170,7 @@ export function AccountActions({
             size="sm"
             className="h-8 gap-1.5 text-xs"
             onClick={() => onResume(account.accountId)}
-            disabled={busy || readOnly}
+            disabled={busy || readOnly || pausePending}
           >
             <Play className="h-3.5 w-3.5" />
             {t("common.actions.resume")}
@@ -180,7 +182,7 @@ export function AccountActions({
             variant="outline"
             className="h-8 gap-1.5 text-xs"
             onClick={() => onPause(account.accountId)}
-            disabled={busy || readOnly}
+            disabled={busy || readOnly || pausePending}
           >
             <Pause className="h-3.5 w-3.5" />
             {t("common.actions.pause")}

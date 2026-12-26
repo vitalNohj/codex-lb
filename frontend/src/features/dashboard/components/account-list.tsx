@@ -44,6 +44,7 @@ type AccountListProps = {
   expanded?: boolean;
   compact?: boolean;
   readOnly?: boolean;
+  pendingPauseIds?: readonly string[];
   sort?: AccountListSort;
   onSortChange?: (sort: AccountListSort) => void;
   onAction?: (account: AccountSummary, action: AccountAction) => void;
@@ -315,6 +316,7 @@ export function AccountList({
   expanded = false,
   compact = false,
   readOnly = false,
+  pendingPauseIds,
   sort: controlledSort,
   onSortChange,
   onAction,
@@ -607,7 +609,7 @@ export function AccountList({
                     className="h-7 w-7 rounded-md p-0 text-emerald-600 hover:bg-emerald-500/10 hover:text-emerald-700 dark:text-emerald-400 dark:hover:text-emerald-300"
 	                    aria-label={t("dashboard.accountList.resumeAria", { account: title })}
 	                    title={t("common.actions.resume")}
-                    disabled={readOnly}
+                    disabled={readOnly || pendingPauseIds?.includes(account.accountId)}
                     onClick={() => onAction?.(account, "resume")}
                   >
                     <Play className="h-3.5 w-3.5" aria-hidden="true" />
@@ -783,7 +785,7 @@ function ClaudeAuthListRow({
           )}
           aria-label={`${auth.paused ? "Resume" : "Pause"} ${title}`}
           title={auth.paused ? "Resume" : "Pause"}
-          disabled={readOnly || pauseMutation.isPending}
+          disabled={readOnly || pauseMutation.pendingPausedFor(auth.name) !== undefined}
           onClick={() => pauseMutation.mutate({ name: auth.name, paused: !auth.paused })}
         >
           {auth.paused ? <Play className="h-3.5 w-3.5" aria-hidden="true" /> : <Pause className="h-3.5 w-3.5" aria-hidden="true" />}

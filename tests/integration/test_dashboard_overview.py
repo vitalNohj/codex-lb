@@ -13,7 +13,9 @@ from app.db.session import SessionLocal
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.schemas import AccountSummary
 from app.modules.claude_sidecar.quota import SidecarAuthQuota, SidecarQuotaSnapshot, snapshot_to_json
+from app.modules.dashboard.schemas import DashboardOverviewResponse
 from app.modules.dashboard.weekly_pace import _weekly_timing
+from app.modules.read_snapshots.service import SnapshotReader
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.settings.repository import SettingsRepository
 from app.modules.usage.repository import UsageRepository
@@ -76,6 +78,53 @@ def test_weekly_credit_pace_timing_treats_naive_reset_as_utc():
 
     assert timing is not None
     assert timing[2] == pytest.approx(naive_utc_to_epoch(reset_at) * 1000.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("before", "action", "after"),
+    [
+        (AccountStatus.ACTIVE, "pause", "paused"),
+        (AccountStatus.PAUSED, "reactivate", "active"),
+        (AccountStatus.DEACTIVATED, "reactivate", "active"),
+    ],
+)
+async def test_dashboard_overview_uses_current_account_pause_state(async_client, db_setup, before, action, after):
+    async with SessionLocal() as session:
+        account = _make_account("acc_pause", "private-pause@example.com", status=before)
+        account.chatgpt_account_id = "private-chatgpt"
+        account.workspace_id = "private-workspace"
+        account.workspace_label = "private-label"
+        await AccountsRepository(session).upsert(account)
+
+    await prepare_read_snapshot("/api/dashboard/overview")
+    prepared = (await async_client.get("/api/dashboard/overview")).json()
+    assert prepared["accounts"][0]["status"] == before.value
+    assert prepared["accounts"][0]["workspaceId"] == "private-workspace"
+
+    result = await async_client.post(f"/api/accounts/acc_pause/{action}")
+    assert result.status_code == 200
+    accounts = await async_client.get("/api/accounts")
+    assert accounts.json()["accounts"][0]["status"] == after
+
+    response = await async_client.get("/api/dashboard/overview")
+    assert response.status_code == 200
+    updated = response.json()
+    assert updated.pop("snapshot")["generation"] == prepared.pop("snapshot")["generation"]
+    prepared["accounts"][0]["status"] = after
+    assert updated == prepared
+
+    async with SessionLocal() as session:
+        viewer = DashboardOverviewResponse.model_validate(
+            await SnapshotReader(session).dashboard(timeframe="7d", redact_identity=True)
+        )
+    public_account = viewer.accounts[0]
+    assert public_account.status == after
+    assert public_account.email != account.email
+    assert public_account.display_name == public_account.email
+    assert public_account.chatgpt_account_id is None
+    assert public_account.workspace_id is None
+    assert public_account.workspace_label is None
 
 
 @pytest.mark.asyncio

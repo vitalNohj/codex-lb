@@ -17,7 +17,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
-import { listAccounts } from "@/features/accounts/api";
+import { accountsListQueryOptions } from "@/features/accounts/queries";
 import { hasPermission, useAuthStore } from "@/features/auth/hooks/use-auth";
 import { getSettings } from "@/features/settings/api";
 import { PAGE_MAX_WIDTH_CLASS } from "@/hooks/use-page-width";
@@ -69,8 +69,7 @@ export function AppHeader({
   const togglePrivacy = usePrivacyStore((s) => s.toggle);
   const PrivacyIcon = blurred ? EyeOff : Eye;
   const { data: accounts = [] } = useQuery({
-    queryKey: ["accounts", "list"],
-    queryFn: listAccounts,
+    ...accountsListQueryOptions,
     select: (data) => data.accounts,
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,

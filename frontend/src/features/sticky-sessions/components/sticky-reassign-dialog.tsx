@@ -6,7 +6,7 @@ import { AlertMessage } from "@/components/alert-message";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { listAccounts } from "@/features/accounts/api";
+import { accountsListQueryOptions } from "@/features/accounts/queries";
 import { REASSIGN_STICKY_SESSION_TIMEOUT_MS, reassignStickySession } from "@/features/sticky-sessions/api";
 import type { StickySessionEntry } from "@/features/sticky-sessions/schemas";
 import { usePrivacyStore } from "@/hooks/use-privacy";
@@ -18,7 +18,7 @@ export function StickyReassignDialog({ entry, onClose }: { entry: StickySessionE
   const queryClient = useQueryClient();
   const [accountId, setAccountId] = useState("");
   const pendingRequestRef = useRef<{ controller: AbortController; timer: ReturnType<typeof setTimeout> } | null>(null);
-  const accounts = useQuery({ queryKey: ["accounts", "list"], queryFn: listAccounts });
+  const accounts = useQuery(accountsListQueryOptions);
 
   const abortPendingRequest = () => {
     const pending = pendingRequestRef.current;

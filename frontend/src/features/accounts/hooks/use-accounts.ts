@@ -12,7 +12,6 @@ import {
   getAccountUsageResetCredits,
   getRateLimitResetCredits,
   importAccount,
-  listAccounts,
   pauseAccount,
   probeAccount,
   reactivateAccount,
@@ -27,6 +26,8 @@ import type {
   AccountRoutingPolicy,
   AccountUsageResetConsumeResponse,
 } from "@/features/accounts/schemas";
+import { CODEX_PAUSE_MUTATION_KEY, optimisticallySetAccountPause, usePendingCodexPauses } from "@/features/accounts/pause-cache";
+import { accountsListQueryOptions } from "@/features/accounts/queries";
 import type { RedeemAllResult } from "@/features/accounts/redeem-all";
 
 async function invalidateAccountRelatedQueries(queryClient: ReturnType<typeof useQueryClient>, accountId?: string) {
@@ -76,6 +77,7 @@ function createRedeemRequestId(): string {
  * from another source (e.g. the dashboard overview query).
  */
 export function useAccountMutations() {
+  const pendingPauseIds = usePendingCodexPauses();
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const usageResetRedeemRequestRef = useRef<{
@@ -98,24 +100,34 @@ export function useAccountMutations() {
   });
 
   const pauseMutation = useMutation({
+    mutationKey: CODEX_PAUSE_MUTATION_KEY,
     mutationFn: pauseAccount,
+    onMutate: (accountId) => optimisticallySetAccountPause(queryClient, { kind: "codex", accountId, status: "paused" }),
     onSuccess: () => {
       toast.success(t("accounts.toasts.paused"));
-      void invalidateAccountRelatedQueries(queryClient);
     },
     onError: (error: Error) => {
       toast.error(error.message || t("accounts.toasts.pauseFailed"));
     },
+    onSettled: async (_data, error, _accountId, patch) => {
+      await patch?.finish(error !== null);
+      void invalidateAccountRelatedQueries(queryClient);
+    },
   });
 
   const resumeMutation = useMutation({
+    mutationKey: CODEX_PAUSE_MUTATION_KEY,
     mutationFn: reactivateAccount,
+    onMutate: (accountId) => optimisticallySetAccountPause(queryClient, { kind: "codex", accountId, status: "active" }),
     onSuccess: () => {
       toast.success(t("accounts.toasts.resumed"));
-      void invalidateAccountRelatedQueries(queryClient);
     },
     onError: (error: Error) => {
       toast.error(error.message || t("accounts.toasts.resumeFailed"));
+    },
+    onSettled: async (_data, error, _accountId, patch) => {
+      await patch?.finish(error !== null);
+      void invalidateAccountRelatedQueries(queryClient);
     },
   });
 
@@ -325,6 +337,7 @@ export function useAccountMutations() {
     importMutation,
     pauseMutation,
     resumeMutation,
+    pendingPauseIds,
     setAliasMutation,
     subscriptionInfoMutation,
     deleteMutation,
@@ -373,8 +386,7 @@ export function useAccountUsageResetCredits(accountId: string | null) {
 
 export function useAccounts() {
   const { data, error, isFetching, isLoading, isPending, isSuccess, refetch } = useQuery({
-    queryKey: ["accounts", "list"],
-    queryFn: listAccounts,
+    ...accountsListQueryOptions,
     select: (data) => data.accounts,
     refetchInterval: 30_000,
     refetchIntervalInBackground: false,

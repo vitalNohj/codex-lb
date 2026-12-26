@@ -3,6 +3,11 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import {
+  CLAUDE_PAUSE_MUTATION_KEY,
+  optimisticallySetAccountPause,
+  usePendingClaudePauses,
+} from "@/features/accounts/pause-cache";
 import { ApiError } from "@/lib/api-client";
 import type { AccountSummary, SidecarAuthAccount } from "@/features/accounts/schemas";
 import type { DashboardOverview } from "@/features/dashboard/schemas";
@@ -77,6 +82,7 @@ import type {
 
 const SETTINGS_DETAIL_QUERY_KEY = ["settings", "detail"] as const;
 const SETTINGS_UPSTREAM_PROXY_QUERY_KEY = ["settings", "upstream-proxy"] as const;
+const CLAUDE_SIDECAR_ROUTING_QUERY_KEY = ["settings", "claude-sidecar", "routing"] as const;
 export const CLIPROXY_ACCOUNTS_QUERY_KEY = ["settings", "cliproxy-accounts"] as const;
 
 let settingsSaveChain: Promise<unknown> = Promise.resolve();
@@ -468,20 +474,40 @@ export function useSidecarConnectionTest(provider: SidecarConnectionProvider) {
 
 export function useClaudeSidecarAccountPause() {
   const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ name, paused }: { name: string; paused: boolean }) =>
-      setClaudeSidecarAccountPaused(name, paused),
+  const pending = usePendingClaudePauses();
+  const mutation = useMutation({
+    mutationKey: CLAUDE_PAUSE_MUTATION_KEY,
+    mutationFn: async ({ name, paused }: { name: string; paused: boolean }) => {
+      const response = await setClaudeSidecarAccountPaused(name, paused);
+      if (response.status !== "healthy") {
+        throw new Error(response.message || "Failed to update CLIProxyAPI account pause state");
+      }
+      return response;
+    },
+    onMutate: ({ name, paused }) => optimisticallySetAccountPause(queryClient, { kind: "claude", name, paused }),
     onError: (error: Error) => {
       toast.error(error.message || "Failed to update CLIProxyAPI account pause state");
     },
-    onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "routing"] });
+    onSettled: async (data, error, { name, paused }, patch) => {
+      await patch?.finish(error !== null);
+      if (data) {
+        await queryClient.cancelQueries({ queryKey: CLAUDE_SIDECAR_ROUTING_QUERY_KEY });
+        // Keep the saved action visible when the pending Settings override clears.
+        queryClient.setQueryData<ClaudeSidecarRoutingResponse>(CLAUDE_SIDECAR_ROUTING_QUERY_KEY, (routing) =>
+          routing && {
+            ...routing,
+            accounts: routing.accounts.map((account) => account.name === name ? { ...account, paused } : account),
+          },
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: CLAUDE_SIDECAR_ROUTING_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "quota"] });
       void queryClient.invalidateQueries({ queryKey: ["accounts", "list"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });
       void queryClient.invalidateQueries({ queryKey: CLIPROXY_ACCOUNTS_QUERY_KEY });
     },
   });
+  return { ...mutation, pendingPausedFor: (name: string) => pending.find((request) => request.name === name)?.paused };
 }
 
 export function useClaudeSidecarAccountExcludedModels() {

@@ -1,11 +1,18 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { QueryClient } from "@tanstack/react-query";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { HttpResponse, http } from "msw";
 import { MemoryRouter } from "react-router-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { SidecarAuthAccountSchema, type AccountSummary } from "@/features/accounts/schemas";
+import { ClaudeAuthCard } from "@/features/dashboard/components/account-card";
 import { AccountList } from "@/features/dashboard/components/account-list";
+import { useDashboard } from "@/features/dashboard/hooks/use-dashboard";
 import { usePrivacyStore } from "@/hooks/use-privacy";
-import { createAccountSummary } from "@/test/mocks/factories";
+import { createAccountSummary, createDashboardOverview } from "@/test/mocks/factories";
+import { server } from "@/test/mocks/server";
 import { renderWithProviders } from "@/test/utils";
 
 afterEach(() => {
@@ -349,6 +356,102 @@ describe("AccountList", () => {
     expect(screen.getByRole("button", { name: "Pause one@example.com" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Resume two@example.com" })).toBeInTheDocument();
     expect(screen.getByText("Paused")).toBeInTheDocument();
+  });
+
+  it("changes Pause on one click, then rolls back only the failed sign-in", async () => {
+    const user = userEvent.setup();
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const account = createAccountSummary({
+      accountId: "claude-sidecar",
+      synthetic: true,
+      kind: "sidecar",
+      provider: "claude",
+      sidecarAuths: ["one", "two"].map((name) =>
+        SidecarAuthAccountSchema.parse({ name, provider: "claude", email: `${name}@example.com` }),
+      ),
+    });
+    const overview = createDashboardOverview({ accounts: [account] });
+    const queryClient = new QueryClient();
+    const overviewKey = ["dashboard", "overview", "7d"];
+    queryClient.setQueryData(overviewKey, overview);
+    queryClient.setQueryData(["accounts", "list"], { accounts: [account] });
+    let finishFirst!: () => void;
+    const pendingFirst = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const requests: unknown[] = [];
+    let secondPaused = false;
+    let overviewReads = 0;
+    server.use(
+      http.get("*/api/dashboard/overview", () => {
+        overviewReads++;
+        return HttpResponse.json({
+          ...overview,
+          accounts: [{ ...account, sidecarAuths: [account.sidecarAuths[0], { ...account.sidecarAuths[1], paused: secondPaused }] }],
+        });
+      }),
+      http.put("*/api/claude-sidecar/routing/paused", async ({ request }) => {
+        const body = await request.json() as { name: string; paused: boolean };
+        requests.push(body);
+        if (body.name === "one") {
+          await pendingFirst;
+          return HttpResponse.json({ status: "error", message: "Pause failed" });
+        }
+        secondPaused = body.paused;
+        return HttpResponse.json({ status: "healthy" });
+      }),
+    );
+
+    function CachedDashboard() {
+      const { data } = useDashboard("7d");
+      if (!data) return null;
+      return (
+        <>
+          <section aria-label="Card">
+            <ClaudeAuthCard account={data.accounts[0]} auth={data.accounts[0].sidecarAuths[0]} />
+          </section>
+          <section aria-label="List"><AccountList accounts={data.accounts} /></section>
+        </>
+      );
+    }
+
+    renderWithProviders(<CachedDashboard />, { queryClient });
+    const card = within(screen.getByRole("region", { name: "Card" }));
+    const list = within(screen.getByRole("region", { name: "List" }));
+    const cachedAuths = () => queryClient.getQueryData<{ accounts: AccountSummary[] }>(["accounts", "list"])
+      ?.accounts[0].sidecarAuths.map((auth) => auth.paused);
+    try {
+      await user.click(list.getByRole("button", { name: "Pause one@example.com" }));
+      expect(await list.findByRole("button", { name: "Resume one@example.com" })).toBeDisabled();
+      expect(card.getByRole("button", { name: "Resume one@example.com" })).toBeDisabled();
+      expect(cachedAuths()).toEqual([true, false]);
+
+      const secondButton = list.getByRole("button", { name: "Pause two@example.com" });
+      expect(secondButton).toBeEnabled();
+      const readsBeforeSecondPause = overviewReads;
+      await user.click(secondButton);
+      await waitFor(() => {
+        expect(list.getByRole("button", { name: "Resume two@example.com" })).toBeEnabled();
+        expect(overviewReads).toBeGreaterThan(readsBeforeSecondPause);
+        expect(queryClient.getQueryState(overviewKey)?.fetchStatus).toBe("idle");
+      });
+      expect(list.getByRole("button", { name: "Resume one@example.com" })).toBeDisabled();
+      expect(cachedAuths()).toEqual([true, true]);
+    } finally {
+      finishFirst();
+    }
+    await waitFor(() => expect(list.getByRole("button", { name: "Pause one@example.com" })).toBeEnabled());
+    expect(card.getByRole("button", { name: "Pause one@example.com" })).toBeEnabled();
+    expect(list.getByRole("button", { name: "Resume two@example.com" })).toBeEnabled();
+    expect(cachedAuths()).toEqual([false, true]);
+    expect(toastError).toHaveBeenCalledWith("Pause failed");
+
+    await user.click(list.getByRole("button", { name: "Resume two@example.com" }));
+    await waitFor(() => expect(list.getByRole("button", { name: "Pause two@example.com" })).toBeEnabled());
+    expect(cachedAuths()).toEqual([false, false]);
+    expect(requests).toEqual([
+      { name: "one", paused: true },
+      { name: "two", paused: true },
+      { name: "two", paused: false },
+    ]);
   });
 
   it("shows Rate limited and Resume for a held CLI Proxy API auth row", () => {

@@ -40,6 +40,42 @@ function createWrapper(queryClient: QueryClient) {
 }
 
 describe("useClaudeSidecarAccountPause", () => {
+  it("keeps the saved pause visible in Settings while routing revalidation is pending", async () => {
+    const queryClient = createTestQueryClient();
+    const routingKey = ["settings", "claude-sidecar", "routing"];
+    const routing = ClaudeSidecarRoutingResponseSchema.parse({ status: "healthy", accounts: [
+      { name: "target", paused: false, priority: 5 },
+      { name: "other", paused: false, priority: 10 },
+    ] });
+    queryClient.setQueryData(routingKey, routing);
+    let finishRead!: () => void;
+    const pendingRead = new Promise<void>((resolve) => { finishRead = resolve; });
+    server.use(
+      http.put("*/api/claude-sidecar/routing/paused", () => HttpResponse.json({ status: "healthy" })),
+      http.get("*/api/claude-sidecar/routing", async () => {
+        await pendingRead;
+        return new HttpResponse(null, { status: 503 });
+      }),
+    );
+    const { result } = renderHook(() => ({
+      routing: useQuery({ queryKey: routingKey, queryFn: settingsApi.getClaudeSidecarRouting, staleTime: Infinity }),
+      pause: useClaudeSidecarAccountPause(),
+    }), { wrapper: createWrapper(queryClient) });
+
+    try {
+      await result.current.pause.mutateAsync({ name: "target", paused: true });
+      await waitFor(() => {
+        expect(result.current.pause.pendingPausedFor("target")).toBeUndefined();
+        expect(result.current.routing.isFetching).toBe(true);
+        expect(result.current.routing.data?.accounts).toEqual([{ ...routing.accounts[0], paused: true }, routing.accounts[1]]);
+      });
+    } finally {
+      finishRead();
+    }
+    await waitFor(() => expect(result.current.routing.isError).toBe(true));
+    expect(result.current.routing.data?.accounts[0].paused).toBe(true);
+  });
+
   it("refreshes the credential inventory after a pause", async () => {
     const queryClient = createTestQueryClient();
     const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");

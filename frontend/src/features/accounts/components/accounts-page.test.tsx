@@ -89,6 +89,7 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     importMutation: idleMutation(),
     pauseMutation: idleMutation(),
     resumeMutation: idleMutation(),
+    pendingPauseIds: [],
     probeMutation: idleMutation(),
     usageResetMutation: idleMutation(),
     deleteMutation: idleMutation(),
@@ -106,6 +107,7 @@ function idleMutation() {
   return {
     isPending: false,
     error: null,
+    mutate: vi.fn(),
     mutateAsync: vi.fn(),
   };
 }
@@ -301,6 +303,7 @@ describe("AccountsPage", () => {
       importMutation: idleMutation(),
       pauseMutation: idleMutation(),
       resumeMutation: idleMutation(),
+      pendingPauseIds: [],
       probeMutation: idleMutation(),
       usageResetMutation: idleMutation(),
       deleteMutation: idleMutation(),
@@ -344,6 +347,7 @@ describe("AccountsPage", () => {
       importMutation: idleMutation(),
       pauseMutation: idleMutation(),
       resumeMutation: idleMutation(),
+      pendingPauseIds: [],
       probeMutation: idleMutation(),
       usageResetMutation: idleMutation(),
       deleteMutation: idleMutation(),
@@ -391,6 +395,7 @@ describe("AccountsPage", () => {
       importMutation: idleMutation(),
       pauseMutation: idleMutation(),
       resumeMutation: idleMutation(),
+      pendingPauseIds: [],
       probeMutation: idleMutation(),
       usageResetMutation: idleMutation(),
       deleteMutation: idleMutation(),
@@ -445,6 +450,7 @@ describe("AccountsPage", () => {
       importMutation: idleMutation(),
       pauseMutation: idleMutation(),
       resumeMutation: idleMutation(),
+      pendingPauseIds: [],
       probeMutation: idleMutation(),
       usageResetMutation: {
         isPending: false,
@@ -512,6 +518,7 @@ describe("AccountsPage", () => {
       importMutation: idleMutation(),
       pauseMutation: idleMutation(),
       resumeMutation: idleMutation(),
+      pendingPauseIds: [],
       probeMutation: {
         isPending: false,
         error: null,

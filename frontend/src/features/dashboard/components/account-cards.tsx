@@ -19,6 +19,7 @@ export type AccountCardsProps = {
   accounts: AccountSummary[];
   expanded?: boolean;
   readOnly?: boolean;
+  pendingPauseIds?: readonly string[];
   onAction?: AccountCardProps["onAction"];
   /**
    * Size columns from the panel's own width instead of the viewport. Used by
@@ -27,7 +28,7 @@ export type AccountCardsProps = {
   fluidColumns?: boolean;
 };
 
-export function AccountCards({ accounts, expanded = false, readOnly = false, onAction, fluidColumns = false }: AccountCardsProps) {
+export function AccountCards({ accounts, expanded = false, readOnly = false, pendingPauseIds, onAction, fluidColumns = false }: AccountCardsProps) {
   const { t } = useTranslation();
 
   if (accounts.length === 0) {
@@ -74,6 +75,7 @@ export function AccountCards({ accounts, expanded = false, readOnly = false, onA
                 auth={auth}
                 onAction={onAction}
                 variant={xaiLogin ? "xai" : "claude"}
+                readOnly={readOnly}
               />
             </div>
           ));
@@ -84,6 +86,7 @@ export function AccountCards({ accounts, expanded = false, readOnly = false, onA
               account={account}
               showAccountId={account.isEmailDuplicate === true}
               readOnly={readOnly}
+              pausePending={pendingPauseIds?.includes(account.accountId)}
               onAction={onAction}
             />
           </div>

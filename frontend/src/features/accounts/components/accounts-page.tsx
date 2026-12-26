@@ -72,6 +72,7 @@ export function AccountsPage() {
     importMutation,
     pauseMutation,
     resumeMutation,
+    pendingPauseIds,
     setAliasMutation,
     subscriptionInfoMutation,
     probeMutation,
@@ -158,8 +159,6 @@ export function AccountsPage() {
 
   const mutationBusy =
     importMutation.isPending ||
-    pauseMutation.isPending ||
-    resumeMutation.isPending ||
     setAliasMutation.isPending ||
     subscriptionInfoMutation.isPending ||
     probeMutation.isPending ||
@@ -261,8 +260,9 @@ export function AccountsPage() {
             showAccountId={selectedAccount?.isEmailDuplicate === true}
             busy={mutationBusy}
             readOnly={!canWrite}
-            onPause={(accountId) => void pauseMutation.mutateAsync(accountId)}
-            onResume={(accountId) => void resumeMutation.mutateAsync(accountId)}
+            pausePending={selectedAccount !== null && pendingPauseIds.includes(selectedAccount.accountId)}
+            onPause={(accountId) => pauseMutation.mutate(accountId)}
+            onResume={(accountId) => resumeMutation.mutate(accountId)}
             onProbe={(accountId) => probeDialog.show(accountId)}
             onResetUsage={(accountId) => usageResetDialog.show(accountId)}
             onSetSubscriptionInfo={(accountId, payload) => subscriptionInfoMutation.mutateAsync({ accountId, payload })}

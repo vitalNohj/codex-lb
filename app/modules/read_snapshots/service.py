@@ -12,6 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import DashboardBadRequestError, DashboardServiceUnavailableError
 from app.core.types import JsonValue
 from app.core.utils.masking import mask_email
+from app.db.models import AccountStatus
+from app.modules.accounts.repository import AccountsRepository
+from app.modules.claude_sidecar.quota import credential_provider, dashboard_status_for_auth, snapshot_from_json
 from app.modules.dashboard.schemas import DashboardOverviewTimeframeKey
 from app.modules.read_snapshots.keys import report_parameters, resolve_parameters
 from app.modules.read_snapshots.repository import (
@@ -22,6 +25,7 @@ from app.modules.read_snapshots.repository import (
     SnapshotRepository,
     encode_parameters,
 )
+from app.modules.settings.repository import SettingsRepository
 
 
 class SnapshotWarmingError(DashboardServiceUnavailableError):
@@ -32,6 +36,8 @@ class SnapshotWarmingError(DashboardServiceUnavailableError):
 class SnapshotReader:
     def __init__(self, session: AsyncSession) -> None:
         self.repository = SnapshotRepository(session)
+        self._accounts = AccountsRepository(session)
+        self._settings = SettingsRepository(session)
 
     async def watch_timezone(self, zone: str | None) -> bool:
         if zone == "UTC":
@@ -94,8 +100,10 @@ class SnapshotReader:
         else:
             overviews = cast(dict[str, JsonValue], bundle["overviews"])
             result = cast(dict[str, JsonValue], overviews[timeframe])
+            accounts = cast(list[dict[str, JsonValue]], result["accounts"])
+            await self._overlay_pause_state(accounts)
             if redact_identity:
-                for item in cast(list[dict[str, JsonValue]], result["accounts"]):
+                for item in accounts:
                     if item.get("synthetic"):
                         # Provider cards carry a fixed host and name, not an identity.
                         continue
@@ -107,6 +115,41 @@ class SnapshotReader:
                         item[name] = None
         result["snapshot"] = bundle["snapshot"]
         return result
+
+    async def _overlay_pause_state(self, accounts: list[dict[str, JsonValue]]) -> None:
+        # Patch the copied rows, not the generation or any prepared usage.
+        if any(not account.get("synthetic") for account in accounts):
+            statuses = await self._accounts.list_account_statuses()
+            for account in accounts:
+                account_id = account.get("accountId")
+                if account.get("synthetic") or not isinstance(account_id, str):
+                    continue
+                status = statuses.get(account_id)
+                if status is None:
+                    continue
+                prepared_status = account["status"]
+                if (
+                    status == AccountStatus.PAUSED
+                    or prepared_status == AccountStatus.PAUSED
+                    or (prepared_status == AccountStatus.DEACTIVATED and status == AccountStatus.ACTIVE)
+                ):
+                    account["status"] = status.value
+
+        auths = [
+            row for account in accounts for row in cast(list[dict[str, JsonValue]], account.get("sidecarAuths", []))
+        ]
+        if not auths:
+            return
+        snapshot = snapshot_from_json(await self._settings.read_claude_sidecar_quota_state())
+        if snapshot is None:
+            return
+        current = {(credential_provider(auth.provider), auth.name): auth for auth in snapshot.accounts}
+        for row in auths:
+            key = (credential_provider(cast(str | None, row.get("provider"))), cast(str, row["name"]))
+            auth = current.get(key)
+            if auth is not None and (auth.disabled or row.get("paused")):
+                row["paused"] = auth.disabled
+                row["status"] = dashboard_status_for_auth(auth, snapshot.rate_limit_holds)
 
     async def report(
         self,

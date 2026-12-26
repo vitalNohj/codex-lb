@@ -290,6 +290,13 @@ class AccountsRepository:
         result = await self._session.execute(stmt)
         return list(result.scalars().all())
 
+    async def list_account_statuses(self) -> dict[str, AccountStatus]:
+        """Read visible accounts' persisted statuses without loading credentials."""
+        rows = await self._session.execute(
+            select(Account.id, Account.status).where(Account.delete_requested_at.is_(None))
+        )
+        return {account_id: status for account_id, status in rows}
+
     async def account_bundle_identity_matches(self, accounts: list[Account]) -> list[Account | None]:
         """Resolve bundle records with portable workspace-key equivalence and upsert fallbacks."""
         matches: list[Account | None] = []
