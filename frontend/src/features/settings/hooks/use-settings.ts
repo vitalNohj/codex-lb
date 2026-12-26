@@ -82,6 +82,7 @@ import type {
 
 const SETTINGS_DETAIL_QUERY_KEY = ["settings", "detail"] as const;
 const SETTINGS_UPSTREAM_PROXY_QUERY_KEY = ["settings", "upstream-proxy"] as const;
+const CLAUDE_SIDECAR_ROUTING_QUERY_KEY = ["settings", "claude-sidecar", "routing"] as const;
 export const CLIPROXY_ACCOUNTS_QUERY_KEY = ["settings", "cliproxy-accounts"] as const;
 
 let settingsSaveChain: Promise<unknown> = Promise.resolve();
@@ -487,9 +488,19 @@ export function useClaudeSidecarAccountPause() {
     onError: (error: Error) => {
       toast.error(error.message || "Failed to update CLIProxyAPI account pause state");
     },
-    onSettled: async (_data, error, _variables, patch) => {
+    onSettled: async (data, error, { name, paused }, patch) => {
       await patch?.finish(error !== null);
-      void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "routing"] });
+      if (data) {
+        await queryClient.cancelQueries({ queryKey: CLAUDE_SIDECAR_ROUTING_QUERY_KEY });
+        // Keep the saved action visible when the pending Settings override clears.
+        queryClient.setQueryData<ClaudeSidecarRoutingResponse>(CLAUDE_SIDECAR_ROUTING_QUERY_KEY, (routing) =>
+          routing && {
+            ...routing,
+            accounts: routing.accounts.map((account) => account.name === name ? { ...account, paused } : account),
+          },
+        );
+      }
+      void queryClient.invalidateQueries({ queryKey: CLAUDE_SIDECAR_ROUTING_QUERY_KEY });
       void queryClient.invalidateQueries({ queryKey: ["settings", "claude-sidecar", "quota"] });
       void queryClient.invalidateQueries({ queryKey: ["accounts", "list"] });
       void queryClient.invalidateQueries({ queryKey: ["dashboard"] });

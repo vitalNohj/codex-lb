@@ -78,6 +78,50 @@ describe("native account pause state", () => {
     expect(errorToast).toHaveBeenCalledWith("Update failed");
   });
 
+  it.each([true, false])("keeps a placeholder in sync when a pause succeeds=%s", async (succeeds) => {
+    const client = createTestQueryClient();
+    const account = createAccountSummary({ accountId: "target", status: "active" });
+    const overview = createDashboardOverview({ accounts: [account] });
+    client.setQueryData(["dashboard", "overview", "7d"], overview);
+    let finishWrite!: () => void;
+    const pendingWrite = new Promise<void>((resolve) => { finishWrite = resolve; });
+    let finishRead!: () => void;
+    const pendingRead = new Promise<void>((resolve) => { finishRead = resolve; });
+    let status = "active";
+    server.use(
+      http.post("*/api/accounts/target/pause", async () => {
+        await pendingWrite;
+        if (!succeeds) return HttpResponse.json({ error: { message: "Pause failed" } }, { status: 409 });
+        status = "paused";
+        return HttpResponse.json({ status });
+      }),
+      http.get("*/api/dashboard/overview", async ({ request }) => {
+        if (new URL(request.url).searchParams.get("timeframe") === "1d") await pendingRead;
+        return HttpResponse.json({ ...overview, accounts: [{ ...account, status }] });
+      }),
+    );
+    const { result, rerender } = renderHook(({ timeframe }: { timeframe: OverviewTimeframe }) => ({
+      overview: useDashboard(timeframe),
+      ...useAccountMutations(),
+    }), { initialProps: { timeframe: "7d" }, wrapper: createWrapper(client) });
+
+    try {
+      rerender({ timeframe: "1d" });
+      expect(result.current.overview.isPlaceholderData).toBe(true);
+      expect(result.current.overview.data?.accounts[0].status).toBe("active");
+      act(() => { result.current.pauseMutation.mutate("target"); });
+      await waitFor(() => expect(result.current.overview.data?.accounts[0].status).toBe("paused"));
+      finishWrite();
+      await waitFor(() => expect(result.current.pauseMutation.status).toBe(succeeds ? "success" : "error"));
+      expect(result.current.overview.isPlaceholderData).toBe(true);
+      expect(result.current.overview.data).toEqual({ ...overview, accounts: [{ ...account, status }] });
+    } finally {
+      finishWrite();
+      finishRead();
+    }
+    await waitFor(() => expect(result.current.overview.isPlaceholderData).toBe(false));
+  });
+
   it("replaces an uncached timeframe read started before Resume completed", async () => {
     const client = createTestQueryClient();
     const account = createAccountSummary({ accountId: "target", status: "paused" });

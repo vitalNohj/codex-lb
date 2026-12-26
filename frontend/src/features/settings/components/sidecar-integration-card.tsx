@@ -1415,7 +1415,7 @@ function Routing({
               <RoutingPauseButton
                 account={account}
                 pendingPaused={pendingPausedFor?.(account.name)}
-                disabled={busy || isLoading}
+                disabled={busy}
                 onPausedChange={onPausedChange}
               />
             </div>

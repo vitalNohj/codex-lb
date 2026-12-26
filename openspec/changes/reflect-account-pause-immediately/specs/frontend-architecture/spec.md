@@ -10,6 +10,7 @@ The Dashboard and Accounts views SHALL update the selected account or CLIProxyAP
 - **THEN** its status and inverse action appear without waiting for a response or a reload
 - **AND** the inverse action cannot be submitted while that account's write is pending
 - **AND** actions for other accounts remain available
+- **AND** the visible row reflects the edit even when the next dashboard timeframe is still loading
 
 #### Scenario: A pause or resume request fails
 

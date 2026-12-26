@@ -1,7 +1,7 @@
-import { DASHBOARD_OVERVIEW_QUERY_KEY, preservePendingAccountPauses } from "@/features/accounts/pause-cache";
-import { isSnapshotWarming } from "@/schemas/read-snapshot";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 
+import { DASHBOARD_OVERVIEW_QUERY_KEY, preservePendingAccountPauses } from "@/features/accounts/pause-cache";
 import {
   getDashboardOverview,
   getDashboardProjections,
@@ -12,9 +12,10 @@ import {
   type OverviewTimeframe,
 } from "@/features/dashboard/schemas";
 import { getBrowserReportsTimeZone } from "@/features/reports/date";
+import { isSnapshotWarming } from "@/schemas/read-snapshot";
 
-export function useDashboard(timeframe: OverviewTimeframe = DEFAULT_OVERVIEW_TIMEFRAME) {
-  return useQuery({
+function overviewQueryOptions(timeframe: OverviewTimeframe) {
+  return queryOptions({
     queryKey: [...DASHBOARD_OVERVIEW_QUERY_KEY, timeframe],
     queryFn: async ({ client, queryKey, signal }) => {
       const data = await getDashboardOverview({ timeframe });
@@ -25,10 +26,27 @@ export function useDashboard(timeframe: OverviewTimeframe = DEFAULT_OVERVIEW_TIM
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: false,
     retry: (count, error) => !isSnapshotWarming(error) && count < 3,
-    // Switching timeframe keeps the current overview on screen (with the
-    // refresh spinner) instead of dropping back to the full-page skeleton.
-    placeholderData: keepPreviousData,
   });
+}
+
+export function useDashboard(timeframe: OverviewTimeframe = DEFAULT_OVERVIEW_TIMEFRAME) {
+  const [lastReadyTimeframe, setLastReadyTimeframe] = useState<OverviewTimeframe>();
+  const switchingTimeframe = lastReadyTimeframe !== undefined && lastReadyTimeframe !== timeframe;
+  // Observe the previous cache entry without fetching it. A frozen placeholder
+  // would miss pause edits and rollbacks while the new timeframe is loading.
+  const previous = useQuery({
+    ...overviewQueryOptions(lastReadyTimeframe ?? timeframe),
+    enabled: false,
+    subscribed: switchingTimeframe,
+  });
+  const overview = useQuery({
+    ...overviewQueryOptions(timeframe),
+    placeholderData: switchingTimeframe ? previous.data : undefined,
+  });
+  if (overview.data && !overview.isPlaceholderData && lastReadyTimeframe !== timeframe) {
+    setLastReadyTimeframe(timeframe);
+  }
+  return overview;
 }
 
 export function useDashboardProjections(enabled = true) {
